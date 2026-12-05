@@ -8,8 +8,10 @@
 //! the joined `"XY"`). The regression-test harness feeds a single document, so
 //! we shell out to drive a multi-document stream.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run(args: &[&str], stdin: &str) -> (String, i32) {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -20,12 +22,7 @@ fn run(args: &[&str], stdin: &str) -> (String, i32) {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     let code = out.status.code().unwrap_or(-1);
     let s = String::from_utf8(out.stdout)

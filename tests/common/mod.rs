@@ -18,6 +18,11 @@
 //!   and `tests/regression.test`.
 //! - `parallel` — `par_map`, a dep-free order-preserving parallel map used to
 //!   fan the spawn-bound differential harnesses across CPU cores.
+//! - `stdin_feed.rs` (not a module here) — `feed_stdin`, which writes a
+//!   child's stdin and tolerates `EPIPE` when the child exits without reading
+//!   it. Small process-level tests pull it in directly with
+//!   `#[path = "common/stdin_feed.rs"] mod stdin_feed;` so they don't compile
+//!   the proptest helpers above.
 //!
 //! `#[allow(dead_code)]` is applied because each integration test imports
 //! only the subset of helpers it needs; unused ones look dead from the

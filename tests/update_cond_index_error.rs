@@ -16,8 +16,10 @@
 //! stdout, and an empty expected line is the suite's group delimiter. So
 //! assert against stderr / exit status directly.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 struct Run {
     code: i32,
@@ -35,12 +37,7 @@ fn run(filter: &str, input: &str) -> Run {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{input}\n").as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, format!("{input}\n").as_bytes());
     let out = child.wait_with_output().unwrap();
     Run {
         code: out.status.code().unwrap_or(-1),

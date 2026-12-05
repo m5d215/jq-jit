@@ -7,8 +7,10 @@
 //! The regression-test harness only runs without `-r`, so the raw fast path is
 //! exercised here by shelling out with `-r` and a JSON input carrying escapes.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run(args: &[&str], stdin: &str) -> Vec<u8> {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -19,12 +21,7 @@ fn run(args: &[&str], stdin: &str) -> Vec<u8> {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     let mut bytes = out.stdout;
     while bytes.last() == Some(&b'\n') {

@@ -10,8 +10,10 @@
 //!
 //! These assert the exact stdout bytes, so they catch both regressions.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run_bytes(filter: &str, stdin: &str) -> (Vec<u8>, bool) {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -22,12 +24,7 @@ fn run_bytes(filter: &str, stdin: &str) -> (Vec<u8>, bool) {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     (out.stdout, out.status.success())
 }

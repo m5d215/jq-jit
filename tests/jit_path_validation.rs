@@ -16,8 +16,10 @@
 //!   shared rt_ helpers (null-padding instead of "Cannot index", pre-#976
 //!   `key_` alias and missing null-key error).
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run_backend(filter: &str, stdin: &str, backend_env: &str) -> (String, Option<i32>) {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -29,12 +31,7 @@ fn run_backend(filter: &str, stdin: &str, backend_env: &str) -> (String, Option<
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     (
         String::from_utf8_lossy(&out.stdout).trim_end().to_string(),
