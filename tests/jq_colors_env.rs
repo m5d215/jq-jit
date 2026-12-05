@@ -4,8 +4,10 @@
 //! invalid input. jq-jit previously ignored it and always used the default
 //! palette. Shell out so the env var and `-C`/`-Cc` flags are exercised.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run(jq_colors: Option<&str>, args: &[&str], stdin: &[u8]) -> String {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -25,7 +27,7 @@ fn run(jq_colors: Option<&str>, args: &[&str], stdin: &[u8]) -> String {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin);
     let out = child.wait_with_output().expect("wait failed").stdout;
     // Render ESC as `E` so the expected strings stay readable.
     String::from_utf8(out)

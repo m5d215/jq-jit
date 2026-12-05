@@ -8,8 +8,10 @@
 //! so the filter falls back to eval. These tests pin the behavior under
 //! `--force-jit`, which routes everything flattenable through the JIT.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run_force_jit(filter: &str, stdin: &str) -> (String, String, Option<i32>) {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -20,12 +22,7 @@ fn run_force_jit(filter: &str, stdin: &str) -> (String, String, Option<i32>) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     (
         String::from_utf8_lossy(&out.stdout).trim_end().to_string(),

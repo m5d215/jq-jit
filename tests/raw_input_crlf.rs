@@ -3,8 +3,10 @@
 //! `lines()` strips the CR. The regression-test harness can't express the `-R`
 //! flag, so shell out directly and assert exact stdout (CR included).
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run(args: &[&str], stdin: &[u8]) -> String {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -15,7 +17,7 @@ fn run(args: &[&str], stdin: &[u8]) -> String {
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin);
     let out = child.wait_with_output().expect("wait failed");
     String::from_utf8(out.stdout)
         .expect("non-utf8 stdout")

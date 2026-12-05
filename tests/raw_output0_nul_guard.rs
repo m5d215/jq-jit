@@ -8,8 +8,10 @@
 //! `corpus.test` can't cover this (CLI flag + exit-code + stderr), so shell
 //! out and inspect the raw bytes/status instead.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 struct Run {
     stdout: Vec<u8>,
@@ -26,12 +28,7 @@ fn run(args: &[&str], input: &str) -> Run {
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, input.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     Run {
         stdout: out.stdout,

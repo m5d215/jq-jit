@@ -12,8 +12,10 @@
 //! escaped solidus) plus per-record-stateful-but-parallel-safe constructs
 //! (reduce / foreach / limit / regex / string ops).
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 /// Run the binary with the given extra args, feeding `input` on stdin.
 /// Returns (stdout bytes, exit code).
@@ -26,12 +28,7 @@ fn run(args: &[&str], input: &str) -> (Vec<u8>, Option<i32>) {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .expect("failed to write stdin");
+    stdin_feed::feed_stdin(&mut child, input.as_bytes());
     let out = child.wait_with_output().expect("failed to wait jq-jit");
     (out.stdout, out.status.code())
 }

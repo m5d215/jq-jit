@@ -4,8 +4,10 @@
 //! default JSON output keep the RS. The regression-test harness can't express
 //! `--seq`, so shell out and assert exact stdout bytes.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 /// Run jq-jit with the given args, feeding `stdin`, returning raw stdout bytes.
 fn run(args: &[&str], stdin: &[u8]) -> Vec<u8> {
@@ -17,7 +19,7 @@ fn run(args: &[&str], stdin: &[u8]) -> Vec<u8> {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin);
     child.wait_with_output().expect("wait failed").stdout
 }
 

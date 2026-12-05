@@ -2,8 +2,10 @@
 //! `-L<path>` (no space) for the module library path, like jq, in addition to
 //! the separated `-L <path>` / `--library-path <path>` forms.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run(args: &[&str], cwd: Option<&std::path::Path>) -> (String, bool) {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -16,7 +18,7 @@ fn run(args: &[&str], cwd: Option<&std::path::Path>) -> (String, bool) {
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn().expect("failed to spawn jq-jit");
-    child.stdin.take().unwrap().write_all(b"null").unwrap();
+    stdin_feed::feed_stdin(&mut child, b"null");
     let out = child.wait_with_output().expect("wait failed");
     (
         String::from_utf8_lossy(&out.stdout).trim_end().to_string(),

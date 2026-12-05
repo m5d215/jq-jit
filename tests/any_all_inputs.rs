@@ -7,8 +7,10 @@
 //! regression-test harness can't express `-n` plus a multi-document stream, so
 //! shell out directly. Run both the default (JIT) and forced-interpreter paths.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run_env(args: &[&str], stdin: &str, force_interp: bool) -> String {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -23,12 +25,7 @@ fn run_env(args: &[&str], stdin: &str, force_interp: bool) -> String {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     String::from_utf8(out.stdout)
         .expect("non-utf8 stdout")

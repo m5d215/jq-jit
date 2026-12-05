@@ -7,8 +7,10 @@
 //! stdout, while `halt_error` writes to stderr. Shell out and inspect the raw
 //! stderr bytes instead.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn halt_error_stderr(input: &str, filter: &str) -> Vec<u8> {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -19,12 +21,7 @@ fn halt_error_stderr(input: &str, filter: &str) -> Vec<u8> {
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, input.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     out.stderr
 }
