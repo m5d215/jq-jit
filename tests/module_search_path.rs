@@ -8,8 +8,10 @@
 //! Exact default path strings and realpath canonicalisation are
 //! platform/build dependent, so the assertions compute expectations at runtime.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 /// JSON-escape a filesystem path for embedding in an expected output
 /// string. Windows canonical paths (`\\?\C:\...`) contain backslashes,
@@ -30,7 +32,7 @@ fn run(args: &[&str]) -> (String, bool) {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child.stdin.take().unwrap().write_all(b"null").unwrap();
+    stdin_feed::feed_stdin(&mut child, b"null");
     let out = child.wait_with_output().expect("wait failed");
     (
         String::from_utf8_lossy(&out.stdout).trim_end().to_string(),

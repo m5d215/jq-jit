@@ -8,8 +8,10 @@
 //! (stdout, stderr, exit code) triple instead, driving both the stdin path
 //! (eval dispatch) and the `-n` path (JIT dispatch via runtime::call_builtin).
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 struct Run {
     stdout: Vec<u8>,
@@ -26,12 +28,7 @@ fn run_stdin(input: &str, filter: &str) -> Run {
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, input.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     Run {
         stdout: out.stdout,

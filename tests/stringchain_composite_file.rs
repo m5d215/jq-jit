@@ -14,6 +14,9 @@
 
 use std::process::{Command, Stdio};
 
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
+
 fn jq_jit() -> &'static str {
     env!("CARGO_BIN_EXE_jq-jit")
 }
@@ -38,15 +41,14 @@ fn run_file(filter: &str, input: &str, name: &str) -> String {
 
 /// Run the same filter feeding `input` on stdin (the streaming twin).
 fn run_stdin(filter: &str, input: &str) -> String {
-    use std::io::Write;
-    let mut child = Command::new(jq_jit())
+        let mut child = Command::new(jq_jit())
         .args(["-c", filter])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    stdin_feed::feed_stdin(&mut child, input.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     String::from_utf8(out.stdout).expect("non-utf8 stdout").trim_end().to_string()
 }

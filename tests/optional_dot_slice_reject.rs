@@ -4,8 +4,10 @@
 //! both parse. The regression harness skips exit-3 cases, so assert the
 //! compile rejection by shelling out.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run(filter: &str) -> i32 {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -17,12 +19,7 @@ fn run(filter: &str) -> i32 {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"{\"a\":[1,2,3]}")
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, b"{\"a\":[1,2,3]}");
     child
         .wait_with_output()
         .expect("wait failed")

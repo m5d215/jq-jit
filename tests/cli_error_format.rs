@@ -8,8 +8,10 @@
 //! compare stdout, while the error report goes to stderr. Shell out and
 //! inspect the raw stderr line instead.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 const KNOBS: [&[(&str, &str)]; 4] = [
     &[],
@@ -31,12 +33,7 @@ fn first_stderr_line(filter: &str, input: &str, envs: &[(&str, &str)]) -> String
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, input.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     String::from_utf8_lossy(&out.stderr)
         .lines()

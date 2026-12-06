@@ -7,8 +7,10 @@
 //! The regression-test harness parses a single input per case, so a malformed
 //! multi-token stream can't be expressed there — shell out instead.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn run_with_args(args: &[&str], stdin: &str) -> (String, bool) {
     let jq_jit = env!("CARGO_BIN_EXE_jq-jit");
@@ -19,12 +21,7 @@ fn run_with_args(args: &[&str], stdin: &str) -> (String, bool) {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     (
         String::from_utf8_lossy(&out.stdout).trim_end().to_string(),

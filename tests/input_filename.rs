@@ -7,8 +7,10 @@
 //! `regression.test` harness (single stdin document) cannot drive, so we shell
 //! out and verify against the expectations captured from jq 1.8.1.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "common/stdin_feed.rs"]
+mod stdin_feed;
 
 fn jq_jit() -> &'static str {
     env!("CARGO_BIN_EXE_jq-jit")
@@ -33,7 +35,7 @@ fn run_stdin(args: &[&str], stdin: &str) -> String {
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn jq-jit");
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    stdin_feed::feed_stdin(&mut child, stdin.as_bytes());
     let out = child.wait_with_output().expect("wait failed");
     String::from_utf8(out.stdout).expect("non-utf8 stdout").trim_end().to_string()
 }
