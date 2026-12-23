@@ -2,6 +2,7 @@
 //!
 //! Uses Vec-backed ordered map for objects (optimal for typical small JSON objects).
 
+use crate::input_check::Framing;
 use std::cell::{RefCell, UnsafeCell};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -1051,30 +1052,19 @@ where F: FnMut(Value, usize, usize) -> Result<()> {
 }
 
 /// Stream raw JSON byte ranges without parsing values.
-/// For identity filters in compact mode — skips parsing entirely, just validates structure.
-pub fn json_stream_raw<F>(input: &str, mut cb: F) -> Result<()>
+///
+/// `input` must have passed [`crate::input_check::prepare`], and `framing` is
+/// what it reported: searching for newlines is only sound when each document
+/// is known to sit on a line of its own. #1159
+pub fn json_stream_raw<F>(input: &str, framing: Framing, mut cb: F) -> Result<()>
 where F: FnMut(usize, usize) -> Result<()> {
     let bytes = input.as_bytes();
     let mut pos = 0;
     if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { pos = 3; }
-    // Try NDJSON fast path: if first value ends at a newline, use line-based scanning.
-    pos = skip_ws(bytes, pos);
-    if pos < bytes.len() {
-        let end = skip_json_value(bytes, pos)?;
-        let ws_after = skip_ws(bytes, end);
-        if end < bytes.len() && bytes[end] == b'\n' && ws_after == end + 1 {
-            // First value ends exactly at a newline — use NDJSON line scanning for rest
-            cb(pos, end)?;
-            return json_stream_ndjson(bytes, end + 1, cb);
-        }
-        // The default main-loop document reader (`jq .`) is this raw streamer,
-        // not `json_stream` — so it needs the same adjacent-token guard #854
-        // added there. Without it `nullnull` / `true1` / `truefalse` split into
-        // separate documents instead of erroring like jq. #1000
-        reject_adjacent_word_token(bytes, end)?;
-        cb(pos, end)?;
-        pos = ws_after;
+    if framing == Framing::Lines {
+        return json_stream_ndjson(bytes, pos, cb);
     }
+    pos = skip_ws(bytes, pos);
     while pos < bytes.len() {
         let end = skip_json_value(bytes, pos)?;
         reject_adjacent_word_token(bytes, end)?;
@@ -1085,8 +1075,7 @@ where F: FnMut(usize, usize) -> Result<()> {
 }
 
 /// NDJSON fast path: use memchr to find newlines, trimming trailing whitespace.
-/// Each line is assumed to be a single JSON value. Falls back to skip_json_value
-/// if a line looks suspicious (starts with whitespace within the line).
+/// Each line must hold a single JSON value ([`Framing::Lines`]).
 fn json_stream_ndjson<F>(bytes: &[u8], start: usize, mut cb: F) -> Result<()>
 where F: FnMut(usize, usize) -> Result<()> {
     use memchr::memchr;
@@ -4326,31 +4315,6 @@ pub fn push_raw_canon_escapes(buf: &mut Vec<u8>, b: &[u8]) {
     }
 }
 
-/// Rewrite a whole JSON input so every string token already holds the bytes
-/// jq's output encoder would produce, or return `None` when it does so
-/// already (the common case — a single `memchr2` sweep). #1161
-///
-/// The raw-byte fast paths copy, compare and splice input bytes directly, so
-/// a non-canonical escape (`\/`, `\uXXXX`, raw DEL) leaked to stdout — or
-/// sorted by its escaped spelling — from any path that lacked its own gate.
-/// Normalising once at the input boundary covers all of them. Newlines and
-/// document boundaries are preserved: a decoded control character stays
-/// escaped, so `input_line_number` and NDJSON framing are unaffected.
-pub fn canonicalize_input_escapes(input: &str) -> Option<String> {
-    let b = input.as_bytes();
-    let first = memchr::memchr2(b'\\', 0x7F, b)?;
-    // `first` is the first backslash or DEL, so scanning from it stays
-    // aligned with escape pairs.
-    if !raw_contains_noncanon_escape(&b[first..]) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(b.len());
-    push_raw_canon_escapes(&mut out, b);
-    // SAFETY: tokens are either copied verbatim from `input` or re-encoded by
-    // `push_string_content_canon`, which emits UTF-8.
-    Some(unsafe { String::from_utf8_unchecked(out) })
-}
-
 /// Append a JSON string token `key` (including its surrounding quotes),
 /// re-encoding non-canonical escapes (`\/`, `\uXXXX`; #780 / #1027).
 /// Fast-paths the common escape-free key with a single `extend_from_slice`.
@@ -4842,7 +4806,7 @@ fn skip_ws(b: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-const MAX_JSON_DEPTH: usize = 10000;
+pub(crate) const MAX_JSON_DEPTH: usize = 10000;
 
 /// Recognise jq's case-insensitive special-float literals (`nan`, `inf`,
 /// `infinity`) at the given position, with optional `+`/`-` prefix already

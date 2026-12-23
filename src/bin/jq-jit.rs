@@ -78,6 +78,18 @@ fn raw_inputs_with_lines(content: &str) -> Vec<(Value, u64)> {
         .collect()
 }
 
+/// Read all of stdin, replacing invalid UTF-8 with U+FFFD as jq does.
+/// `read_to_string` instead discards the entire input on one bad byte. #1159
+fn read_stdin_lossy() -> String {
+    let mut bytes = Vec::new();
+    if let Err(e) = io::stdin().lock().read_to_end(&mut bytes) {
+        eprintln!("jq: error reading input: {}", e);
+        process::exit(2);
+    }
+    String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Returns true if `bytes` contains `\uD[8-F]X` — a JSON `\u` escape that
 /// decodes to a surrogate codepoint. Identity passthrough must defer to
 /// the slow parser for these so jq's lone-surrogate semantics apply
@@ -471,6 +483,7 @@ fn commit_batch(
 /// lazy-stream exit-5 behavior, #856).
 fn run_parallel_json_stream(
     content: &str,
+    framing: Framing,
     jobs: usize,
     filter_str: &str,
     lib_dirs: &[String],
@@ -487,7 +500,7 @@ fn run_parallel_json_stream(
     // Record byte ranges in stream order. A malformed document stops the scan
     // with the leading valid ranges retained.
     let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let parse_err = match json_stream_raw(content, |s, e| {
+    let parse_err = match json_stream_raw(content, framing, |s, e| {
         ranges.push((s, e));
         Ok(())
     }) {
@@ -629,7 +642,8 @@ fn run_parallel_json_stream(
     }
 }
 
-use jq_jit::value::{Value, json_to_value, json_stream, json_stream_reader, json_stream_offsets, json_stream_raw, json_stream_project, json_value_has_duplicate_keys, json_stream_has_duplicate_keys, json_object_get_num, json_object_get_two_nums, json_object_get_field_raw, json_object_get_fields_raw_buf, parse_json_num, json_value_length, json_object_keys_unsorted_to_buf,json_object_keys_join_to_buf, json_object_has_key, json_object_has_all_keys, json_object_has_any_key, json_object_del_field, json_object_del_fields, json_object_merge_literal, json_object_sort_keys, json_each_value_raw, json_each_value_cb, json_to_entries_raw, json_object_set_field_raw, json_object_update_field_num, json_object_update_field_num_chain,json_object_select_then_update_num, json_object_select_then_update_str_concat, json_object_select_compound_then_update_num, json_object_select_str_then_update_num, is_json_compact, push_json_compact_raw, push_tojson_raw, push_json_pretty_raw, push_json_pretty_raw_at, value_to_json_precise, value_to_json_pretty_ext, push_compact_line, push_compact_line_color, push_pretty_line, push_pretty_line_color, push_jq_number_bytes, write_value_compact_ext, write_value_compact_line, write_value_pretty_line_color, value_to_json_pretty_color, walk_json_transform_nums, pool_value, skip_json_value, raw_contains_non_canonical_number, append_canonical_value, raw_contains_noncanon_escape, push_raw_canon_escapes, canonicalize_input_escapes};
+use jq_jit::value::{Value, json_to_value, json_stream, json_stream_reader, json_stream_offsets, json_stream_raw, json_stream_project, json_value_has_duplicate_keys, json_stream_has_duplicate_keys, json_object_get_num, json_object_get_two_nums, json_object_get_field_raw, json_object_get_fields_raw_buf, parse_json_num, json_value_length, json_object_keys_unsorted_to_buf,json_object_keys_join_to_buf, json_object_has_key, json_object_has_all_keys, json_object_has_any_key, json_object_del_field, json_object_del_fields, json_object_merge_literal, json_object_sort_keys, json_each_value_raw, json_each_value_cb, json_to_entries_raw, json_object_set_field_raw, json_object_update_field_num, json_object_update_field_num_chain,json_object_select_then_update_num, json_object_select_then_update_str_concat, json_object_select_compound_then_update_num, json_object_select_str_then_update_num, is_json_compact, push_json_compact_raw, push_tojson_raw, push_json_pretty_raw, push_json_pretty_raw_at, value_to_json_precise, value_to_json_pretty_ext, push_compact_line, push_compact_line_color, push_pretty_line, push_pretty_line_color, push_jq_number_bytes, write_value_compact_ext, write_value_compact_line, write_value_pretty_line_color, value_to_json_pretty_color, walk_json_transform_nums, pool_value, raw_contains_non_canonical_number, append_canonical_value, raw_contains_noncanon_escape, push_raw_canon_escapes};
+use jq_jit::input_check::{self, Framing};
 use jq_jit::interpreter::Filter;
 use jq_jit::fast_path::{
     apply_arith_chain_cmp_raw, apply_field_access_raw, apply_field_alternative_raw,
@@ -3286,8 +3300,7 @@ fn real_main() {
 
     // Pre-read stdin so we can estimate input size for JIT decision.
     let stdin_data: Option<String> = if !null_input && files.is_empty() && !raw_input && !stream_unbuffered {
-        let mut s = String::new();
-        io::stdin().lock().read_to_string(&mut s).unwrap_or(0);
+        let mut s = read_stdin_lossy();
         if seq {
             // RFC 7464 application/json-seq: every record begins with an
             // RS (0x1e) byte. jq treats input that has no RS at all (or is
@@ -4330,8 +4343,7 @@ fn real_main() {
             if files.is_empty() {
                 // Read from stdin
                 let stdin_name: std::rc::Rc<str> = std::rc::Rc::from("<stdin>");
-                let mut input_str = String::new();
-                io::stdin().lock().read_to_string(&mut input_str).unwrap_or(0);
+                let mut input_str = read_stdin_lossy();
                 if raw_input {
                     inputs_values.extend(tag_filename(raw_inputs_with_lines(&input_str), &stdin_name));
                 } else {
@@ -4348,8 +4360,8 @@ fn real_main() {
                 // `input_filename` reflects the file the value came from (#926).
                 for file in &files {
                     let fname: std::rc::Rc<str> = std::rc::Rc::from(file.as_str());
-                    let mut content = match std::fs::read_to_string(file) {
-                        Ok(c) => c,
+                    let mut content = match std::fs::read(file) {
+                        Ok(c) => String::from_utf8_lossy(&c).into_owned(),
                         Err(e) => { eprintln!("jq: error: Could not open file {}: {}", file, e); process::exit(2); }
                     };
                     if raw_input {
@@ -4377,11 +4389,7 @@ fn real_main() {
         // `read_next_input`.
         let stdin_name: std::rc::Rc<str> = std::rc::Rc::from("<stdin>");
         let inputs_values: Vec<jq_jit::eval::InputEntry> = if raw_input {
-            let mut buf = String::new();
-            if let Err(e) = io::stdin().lock().read_to_string(&mut buf) {
-                eprintln!("jq: error reading input: {}", e);
-                process::exit(2);
-            }
+            let buf = read_stdin_lossy();
             tag_filename(raw_inputs_with_lines(&buf), &stdin_name)
         } else {
             let input_str = stdin_data.unwrap_or_default();
@@ -4429,11 +4437,7 @@ fn real_main() {
         if raw_input {
             if slurp {
                 // -Rs: read entire stdin as a single string (jq compat)
-                let mut buf = String::new();
-                if let Err(e) = stdin.lock().read_to_string(&mut buf) {
-                    eprintln!("jq: error reading input: {}", e);
-                    process::exit(2);
-                }
+                let buf = read_stdin_lossy();
                 // Slurp consumes the whole stream, so `input_line_number` is the
                 // total `\n` count consumed (#925).
                 jq_jit::eval::set_input_line_number(buf.bytes().filter(|&b| b == b'\n').count() as u64);
@@ -4491,8 +4495,10 @@ fn real_main() {
                 let arr = Value::Arr(std::rc::Rc::new(values));
                 process_input(&arr, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
             } else {
-                // Raw-byte fast paths below copy input bytes to the output. #1161
-                let input_str = canonicalize_input_escapes(&input_str).unwrap_or(input_str);
+                // Raw-byte fast paths below rely on well-formed, canonical
+                // input (#1159, #1161); `input_error` is reported after them.
+                let input_check::Checked { text: input_str, framing, compact_lines, error: input_error } =
+                    input_check::prepare(input_str.as_bytes());
                 let input_bytes = input_str.as_bytes();
                 // input_line_number state: jq reports the count of '\n' consumed
                 // when the value was emitted by the parser's line buffer. Equivalent
@@ -4503,13 +4509,14 @@ fn real_main() {
                 let line_state = std::cell::Cell::new((0u64, 0usize));
                 let parse_result = if parallel_active {
                     run_parallel_json_stream(
-                        &input_str, parallel_jobs, &filter_str, &lib_dirs,
+                        &input_str, framing, parallel_jobs, &filter_str, &lib_dirs,
                         memo_max_entries, par_fmt, &mut out, &exit_state, &mut had_error,
                     )
                 } else if filter.is_empty() {
-                    json_stream_raw(&input_str, |_, _| Ok(()))
+                    // `prepare` already validated the input.
+                    Ok(())
                 } else if let Some(ref lit) = literal_output {
-                    json_stream_raw(&input_str, |_, _| {
+                    json_stream_raw(&input_str, framing, |_, _| {
                         compact_buf.extend_from_slice(lit);
                         compact_buf.push(b'\n');
                         if compact_buf.len() >= 1 << 17 {
@@ -4519,7 +4526,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some(ref ifo) = input_free_output {
-                    json_stream_raw(&input_str, |_, _| {
+                    json_stream_raw(&input_str, framing, |_, _| {
                         for line in ifo {
                             compact_buf.extend_from_slice(line);
                             compact_buf.push(b'\n');
@@ -4535,7 +4542,7 @@ fn real_main() {
                     let aff_refs: Vec<&str> = aff_fields.iter().map(|s| s.as_str()).collect();
                     let is_csv = aff_format == "csv";
                     let mut ranges_buf = vec![(0usize, 0usize); aff_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &aff_refs, &mut ranges_buf) {
                             // Check all string fields for escape sequences — fall back if any
@@ -4603,7 +4610,7 @@ fn real_main() {
                     let is_csv = rcf_format == "csv";
                     let sep = if is_csv { b',' } else { b'\t' };
                     let mut ranges_buf = vec![(0usize, 0usize); rcf_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &rcf_refs, &mut ranges_buf) {
                             // Bail to the generic path if any field is a nested array/object —
@@ -4673,7 +4680,7 @@ fn real_main() {
                     })
                 } else if let Some(ref rev_field) = field_str_reverse {
                     // .field | split("") | reverse | join("") — string reversal
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_str_reverse_raw(raw, rev_field, |inner| {
                             if !inner.contains(&b'\\') && inner.iter().all(|&b| b < 0x80) {
@@ -4712,7 +4719,7 @@ fn real_main() {
                     // .field | split("x") | reverse | join("y") — split, reverse parts, join
                     let split_bytes = srj_split.as_bytes();
                     let join_escaped = json_escape_bytes(srj_join.as_bytes());
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, srj_field) {
                             let val = &raw[vs..ve];
@@ -4782,7 +4789,7 @@ fn real_main() {
                     // .field | ascii_upcase/downcase | split(s) | join(r) — combined case+split+join
                     let split_bytes = csj_split.as_bytes();
                     let join_escaped = json_escape_bytes(csj_join.as_bytes());
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, csj_field) {
                             let val = &raw[vs..ve];
@@ -4858,7 +4865,7 @@ fn real_main() {
                 } else if let Some((ref csn_field, csn_upper, ref csn_sep, csn_idx)) = field_case_split_nth {
                     // .field | ascii_upcase/downcase | split(s) | .[N] — case + split + index
                     let split_bytes = csn_sep.as_bytes();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, csn_field) {
                             let val = &raw[vs..ve];
@@ -4921,7 +4928,7 @@ fn real_main() {
                 } else if let Some((ref cs_field, cs_upper, ref cs_sep)) = field_case_split {
                     // .field | ascii_upcase/downcase | split(s) — case + split to JSON array
                     let split_bytes = cs_sep.as_bytes();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, cs_field) {
                             let val = &raw[vs..ve];
@@ -5007,7 +5014,7 @@ fn real_main() {
                     let single_split = if split_bytes.len() == 1 { Some(split_bytes[0]) } else { None };
                     // Pre-escape join string for JSON output
                     let escaped_join = json_escape_bytes(fsj_join.as_bytes());
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, fsj_field) {
                             let val = &raw[vs..ve];
@@ -5059,7 +5066,7 @@ fn real_main() {
                     let split_bytes = ssj_split.as_bytes();
                     let single_split = if split_bytes.len() == 1 { Some(split_bytes[0]) } else { None };
                     let escaped_join = json_escape_bytes(ssj_join.as_bytes());
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, ssj_field) {
                             let val = &raw[vs..ve];
@@ -5122,7 +5129,7 @@ fn real_main() {
                     // .field | split("s") | .[0] — extract first split segment from raw bytes
                     let delim_bytes = sf_delim.as_bytes();
                     let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sf_field) {
                             let val = &raw[vs..ve];
@@ -5162,7 +5169,7 @@ fn real_main() {
                     // .field | split("s") | last — extract last split segment from raw bytes
                     let delim_bytes = sl_delim.as_bytes();
                     let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sl_field) {
                             let val = &raw[vs..ve];
@@ -5211,7 +5218,7 @@ fn real_main() {
                     // .field | split("s") | last | tonumber — extract last split segment and parse
                     let delim_bytes = slt_delim.as_bytes();
                     let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, slt_field) {
                             let val = &raw[vs..ve];
@@ -5267,7 +5274,7 @@ fn real_main() {
                     let delim_bytes = snt_delim.as_bytes();
                     let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
                     let target_idx = snt_idx as usize;
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, snt_field) {
                             let val = &raw[vs..ve];
@@ -5325,7 +5332,7 @@ fn real_main() {
                     // .field | split("s") | .[N] — extract Nth split segment from raw bytes
                     let delim_bytes = sn_delim.as_bytes();
                     let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sn_field) {
                             let val = &raw[vs..ve];
@@ -5384,7 +5391,7 @@ fn real_main() {
                     use jq_jit::interpreter::SplitConcatPart;
                     let delim_bytes = sc_delim.as_bytes();
                     let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sc_field) {
                             let val = &raw[vs..ve];
@@ -5459,7 +5466,7 @@ fn real_main() {
                     let mut ibuf = itoa::Buffer::new();
                     let use_float = !spl_arith_ops.is_empty();
                     let mut ryu_buf = ryu::Buffer::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, spl_field) {
                             let val = &raw[vs..ve];
@@ -5525,7 +5532,7 @@ fn real_main() {
                     let delim_bytes = slc_delim.as_bytes();
                     let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
                     let threshold_i = slc_threshold as i64;
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, slc_field) {
                             let val = &raw[vs..ve];
@@ -5567,7 +5574,7 @@ fn real_main() {
                 } else if let Some((ref sol_field, ref sol_op, ref sol_arg)) = field_strop_length {
                     // .field | str_op | length — compute length from raw bytes
                     let mut ibuf = itoa::Buffer::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sol_field) {
                             let val = &raw[vs..ve];
@@ -5630,7 +5637,7 @@ fn real_main() {
                     use jq_jit::ir::BinOp;
                     let threshold = flc_n as usize;
                     let threshold_f = flc_n;
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, flc_field) {
                             let val = &raw[vs..ve];
@@ -5672,7 +5679,7 @@ fn real_main() {
                     use jq_jit::ir::BinOp;
                     let threshold = slc_n as usize;
                     let threshold_f = slc_n;
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, slc_field) {
                             let cond_val = &raw[vs..ve];
@@ -5743,7 +5750,7 @@ fn real_main() {
                         vec![slcf_cond.as_str(), slcf_out.as_str()]
                     };
                     let mut ranges_buf = vec![(0usize, 0usize); fields.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some(all_clean) = jq_jit::value::json_object_get_fields_raw_buf_classified(raw, 0, &fields, &mut ranges_buf) {
                             let cond_range = ranges_buf[0];
@@ -5794,7 +5801,7 @@ fn real_main() {
                     let then_idx = all_fields.iter().position(|f| *f == ilcf_then.as_str()).unwrap();
                     let else_idx = all_fields.iter().position(|f| *f == ilcf_else.as_str()).unwrap();
                     let mut ranges_buf = vec![(0usize, 0usize); all_fields.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &all_fields, &mut ranges_buf) {
                             let cond_range = ranges_buf[0];
@@ -5850,7 +5857,7 @@ fn real_main() {
                     }
                     let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_field_unary_arith_raw(
@@ -5917,7 +5924,7 @@ fn real_main() {
                     // [.x, .y] | sort | .[0] — min of two numeric fields
                     let fields: Vec<&str> = vec![m2_f1.as_str(), m2_f2.as_str()];
                     let mut ranges_buf = vec![(0usize, 0usize); 2];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &fields, &mut ranges_buf) {
                             if let (Some(a), Some(b)) = (
@@ -5945,7 +5952,7 @@ fn real_main() {
                     // [.x, .y] | max or min — raw byte fast path
                     let fields: Vec<&str> = vec![mm_f1.as_str(), mm_f2.as_str()];
                     let mut ranges_buf = vec![(0usize, 0usize); 2];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &fields, &mut ranges_buf) {
                             if let (Some(a), Some(b)) = (
@@ -5973,7 +5980,7 @@ fn real_main() {
                     // [.f1, .f2, .f3, ...] | min/max — N-field raw byte fast path
                     let field_refs: Vec<&str> = mm_fields.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
                             let mut result: Option<f64> = None;
@@ -6010,7 +6017,7 @@ fn real_main() {
                     })
                 } else if let Some((ref sl_field, sl_from, sl_to)) = field_slice {
                     // .field[from:to] — raw byte string slice
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sl_field) {
                             let val = &raw[vs..ve];
@@ -6064,7 +6071,7 @@ fn real_main() {
                     let key_idx = field_idx[dk_key.as_str()];
                     let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         // The key is a string (emitted verbatim) and the value
                         // goes through `emit_resolved_value`, which canonicalises
@@ -6141,7 +6148,7 @@ fn real_main() {
                         buf.extend_from_slice(b"\": ");
                         buf
                     }).collect();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
                             let (ks, ke) = ranges_buf[key_idx];
@@ -6184,7 +6191,7 @@ fn real_main() {
                     })
                 } else if let Some((ref fu_field, ref fu_op, fu_n)) = field_update_num {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6209,7 +6216,7 @@ fn real_main() {
                     })
                 } else if let Some((ref nc_field, ref nc_steps)) = field_update_num_chain {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6235,7 +6242,7 @@ fn real_main() {
                 } else if let Some((ref gs_field, ref gs_pattern, ref gs_repl, gs_is_global)) = field_update_gsub {
                     let re = regex::Regex::new(gs_pattern).expect("invalid regex");
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6268,7 +6275,7 @@ fn real_main() {
                     })
                 } else if let Some((ref sf_field, ref sf_sep)) = field_update_split_first {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6301,7 +6308,7 @@ fn real_main() {
                     })
                 } else if let Some((ref sl_field, ref sl_sep)) = field_update_split_last {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6334,7 +6341,7 @@ fn real_main() {
                     })
                 } else if let Some((ref tr_field, ref tr_str, tr_is_rtrim)) = field_update_trim {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6367,7 +6374,7 @@ fn real_main() {
                     })
                 } else if let Some((ref us_field, us_from, us_to)) = field_update_slice {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6403,7 +6410,7 @@ fn real_main() {
                     let then_bytes = sm_then_bytes.as_slice();
                     let else_bytes = sm_else_bytes.as_slice();
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6438,7 +6445,7 @@ fn real_main() {
                     let prefix_json = json_escape_bytes(sc_prefix.as_bytes());
                     let suffix_json = json_escape_bytes(sc_suffix.as_bytes());
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6471,7 +6478,7 @@ fn real_main() {
                     })
                 } else if let Some(ref ul_field) = field_update_length {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6504,7 +6511,7 @@ fn real_main() {
                     })
                 } else if let Some(ref ts_field) = field_update_tostring {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6537,7 +6544,7 @@ fn real_main() {
                     })
                 } else if let Some((ref ut_field, ref ut_re)) = field_update_test {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6570,7 +6577,7 @@ fn real_main() {
                     })
                 } else if let Some((ref faf_dest, ref faf_src, faf_op, faf_n)) = field_assign_field_arith {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let (target_buf, is_pretty) = if use_pretty_buf {
                             tmp.clear();
@@ -6598,7 +6605,7 @@ fn real_main() {
                     })
                 } else if let Some((ref tf_dest, ref tf_src1, ref tf_src2, tf_op)) = field_assign_two_fields {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let (target_buf, is_pretty) = if use_pretty_buf {
                             tmp.clear();
@@ -6626,7 +6633,7 @@ fn real_main() {
                     })
                 } else if let Some((ref scu_sel_field, scu_cmp_op, scu_threshold, ref scu_upd_field, scu_arith_op, scu_arith_val)) = select_cmp_then_update_num {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         match json_object_select_then_update_num(raw, 0, scu_sel_field, scu_cmp_op, scu_threshold, scu_upd_field, scu_arith_op, scu_arith_val, &mut tmp) {
                             Some(true) => {
@@ -6659,7 +6666,7 @@ fn real_main() {
                     let prefix_json = json_escape_bytes(scus_prefix.as_bytes());
                     let suffix_json = json_escape_bytes(scus_suffix.as_bytes());
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         match json_object_select_then_update_str_concat(raw, 0, scus_sel_field, scus_cmp_op, scus_threshold, scus_upd_field, &prefix_json, &suffix_json, &mut tmp) {
                             Some(true) => {
@@ -6690,7 +6697,7 @@ fn real_main() {
                     })
                 } else if let Some((scu_logic, ref scu_conds, ref scu_upd_field, scu_arith_op, scu_arith_val)) = select_compound_then_update_num {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         match json_object_select_compound_then_update_num(raw, 0, scu_logic, scu_conds, scu_upd_field, scu_arith_op, scu_arith_val, &mut tmp) {
                             Some(true) => {
@@ -6721,7 +6728,7 @@ fn real_main() {
                     })
                 } else if let Some((ref sstu_cond_field, ref sstu_test_type, ref sstu_test_arg, ref sstu_upd_field, sstu_arith_op, sstu_arith_val)) = select_str_then_update_num {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         match json_object_select_str_then_update_num(raw, 0, sstu_cond_field, sstu_test_type, sstu_test_arg, sstu_upd_field, sstu_arith_op, sstu_arith_val, &mut tmp) {
                             Some(true) => {
@@ -6752,7 +6759,7 @@ fn real_main() {
                     })
                 } else if let Some((ref fa_field, ref fa_val)) = field_assign_const {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6777,7 +6784,7 @@ fn real_main() {
                     })
                 } else if let Some((ref uc_field, uc_up)) = field_update_case {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -6816,7 +6823,7 @@ fn real_main() {
                     // Non-canonical numeric literals (e.g. `1e10` → `1E+10`)
                     // need re-rendering through Value, so detour through
                     // push_compact_line for those records (#598).
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if !raw.is_empty() && tf_bytes.contains(&raw[0]) {
                             if raw_contains_non_canonical_number(raw) {
@@ -6852,49 +6859,10 @@ fn real_main() {
                     let mut bom_skip = 0usize;
                     if ib.len() >= 3 && ib[0] == 0xEF && ib[1] == 0xBB && ib[2] == 0xBF { bom_skip = 3; }
                     let content = &ib[bom_skip..];
-                    let whole_file_compact = if content.len() > 1
-                        && matches!(content[0], b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
-                        && content[content.len() - 1] == b'\n'
-                    {
-                        // Sample first, last, and middle lines to verify compact
-                        let mut all_compact = true;
-                        let mut checked = 0;
-                        let check_positions = [0, content.len() / 4, content.len() / 2, content.len() * 3 / 4];
-                        for &check_pos in &check_positions {
-                            // Find line starting at or after check_pos
-                            let pos = if check_pos == 0 { 0 } else {
-                                match memchr::memchr(b'\n', &content[check_pos..]) {
-                                    Some(off) => check_pos + off + 1,
-                                    None => content.len(),
-                                }
-                            };
-                            if pos >= content.len() { continue; }
-                            if let Some(nl) = memchr::memchr(b'\n', &content[pos..]) {
-                                let line = &content[pos..pos + nl];
-                                if !line.is_empty() && !is_json_compact(line) {
-                                    all_compact = false;
-                                    break;
-                                }
-                                // Validate shape so obviously-invalid lines (trailing
-                                // commas, raw control chars, ...) can't slip through
-                                // the byte-copy shortcut below. When a sampled line
-                                // fails we fall through to json_stream_raw, which
-                                // parses every line and reports the error.
-                                if !line.is_empty() {
-                                    match skip_json_value(line, 0) {
-                                        Ok(end) if end == line.len() => {}
-                                        _ => { all_compact = false; break; }
-                                    }
-                                }
-                                checked += 1;
-                            }
-                        }
-                        all_compact && checked > 0
-                    } else { false };
                     // Whole-file shortcut: only safe when no value in the stream has
                     // duplicate object keys. jq dedupes those last-wins at parse time
                     // (#233); copying bytes through preserves them.
-                    let stream_clean = whole_file_compact
+                    let stream_clean = compact_lines
                         && !raw_contains_non_canonical_number(content)
                         && !raw_contains_del_byte(content)
                         && !raw_contains_noncanon_escape(content)
@@ -6903,7 +6871,7 @@ fn real_main() {
                         let _ = out.write_all(content);
                         Ok(())
                     } else {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             if json_value_has_duplicate_keys(raw) {
                                 let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -6930,7 +6898,7 @@ fn real_main() {
                         })
                     }
                 } else if filter.is_identity() && use_pretty_buf && !color_output && !exit_status && !seq {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_value_has_duplicate_keys(raw) || raw_contains_non_canonical_number(raw) {
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -6946,7 +6914,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some(ref fa_field) = field_access {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_access_raw(raw, fa_field, |bytes, clean| {
                             // `clean` scalars are verbatim-safe (no dup keys,
@@ -6971,7 +6939,7 @@ fn real_main() {
                     })
                 } else if let Some(ref nf) = nested_field {
                     let nf_refs: Vec<&str> = nf.iter().map(|s| s.as_str()).collect();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_nested_field_access_raw(raw, &nf_refs, |bytes| {
                             emit_raw_ln!(&mut compact_buf, bytes);
@@ -7001,7 +6969,7 @@ fn real_main() {
                     let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                     let resolved = resolve_remap_exprs_array(celems, &field_idx);
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_object_compute_raw(
                             raw,
@@ -7043,7 +7011,7 @@ fn real_main() {
                 } else if let Some(ref af) = array_field {
                     let af_refs: Vec<&str> = af.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); af_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_full_object_fields_raw(
                             raw,
@@ -7086,7 +7054,7 @@ fn real_main() {
                 } else if let Some(ref mf) = multi_field {
                     let mf_refs: Vec<&str> = mf.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); mf_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_multi_field_access_raw(
                             raw,
@@ -7119,7 +7087,7 @@ fn real_main() {
                         //   "key": value,
                         //   ...
                         // }
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let outcome = apply_full_object_fields_raw(
                                 raw,
@@ -7162,7 +7130,7 @@ fn real_main() {
                             prefix.extend_from_slice(b"\":");
                             key_prefixes.push(prefix);
                         }
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let outcome = apply_full_object_fields_raw(
                                 raw,
@@ -7207,7 +7175,7 @@ fn real_main() {
                     };
                     let obj_close: &[u8] = if use_pretty_buf { b"\n}\n" } else { b"}\n" };
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_object_compute_raw(
                             raw,
@@ -7248,7 +7216,7 @@ fn real_main() {
                         .map(|rexpr| resolve_one_remap(rexpr, &field_idx))
                         .collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_object_compute_raw(
                             raw,
@@ -7275,7 +7243,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref f1, ref op, ref f2)) = field_binop {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_binop_raw(raw, f1, f2, *op, |result| {
                             push_jq_number_bytes(&mut compact_buf, result);
@@ -7292,7 +7260,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref f1, ref op1, ref f2, ref op2, const_val)) = two_field_binop_const {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_two_field_binop_const_raw(
                             raw, f1, f2, *op1, *op2, const_val,
@@ -7312,7 +7280,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref f1, ref op, ref f2)) = field_binop_tostring {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_binop_raw(raw, f1, f2, *op, |result| {
                             compact_buf.push(b'"');
@@ -7335,7 +7303,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref field, ref uop)) = field_unary_num {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_unary_num_raw(raw, field, *uop, &mut compact_buf);
                         if let RawApplyOutcome::Bail = outcome {
@@ -7349,7 +7317,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref field, ref uop, ref arith_steps)) = field_unary_arith {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_unary_arith_raw(
                             raw, field, *uop, arith_steps,
@@ -7369,7 +7337,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref field, ref bop, cval, ref uop_opt, const_left)) = field_binop_const_unary {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_binop_const_unary_raw(
                             raw, field, *bop, cval, *uop_opt, const_left,
@@ -7389,7 +7357,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref field, ref ops)) = field_arith_chain {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_arith_chain_raw(raw, field, ops, |result| {
                             push_jq_number_bytes(&mut compact_buf, result);
@@ -7407,7 +7375,7 @@ fn real_main() {
                     })
                 } else if let Some((ref field, ref ops)) = field_arith_tostring {
                     // .field arith_chain | tostring — arithmetic then format as string
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_arith_chain_raw(raw, field, ops, |result| {
                             compact_buf.push(b'"');
@@ -7434,7 +7402,7 @@ fn real_main() {
                     let field_refs: Vec<&str> = nfields.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); nf_count];
                     let mut vals_buf: Vec<f64> = vec![0.0; nf_count];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_numeric_expr_raw(
                             raw, &field_refs, arith, None,
@@ -7459,7 +7427,7 @@ fn real_main() {
                     let field_refs: Vec<&str> = nfields.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); nf_count];
                     let mut vals_buf: Vec<f64> = vec![0.0; nf_count];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_numeric_expr_raw(
                             raw, &field_refs, arith, Some(math_op),
@@ -7480,7 +7448,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref f1, ref cmp_op, ref f2)) = field_field_cmp {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_field_cmp_raw(raw, f1, f2, *cmp_op, |result| {
                             compact_buf.extend_from_slice(if result { b"true\n" } else { b"false\n" });
@@ -7496,7 +7464,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref field, ref cmp_op, cval)) = field_const_cmp {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_const_cmp_raw(raw, field, *cmp_op, cval, |result| {
                             compact_buf.extend_from_slice(if result { b"true\n" } else { b"false\n" });
@@ -7512,7 +7480,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref field, ref arith_ops, ref cmp_op, threshold)) = arith_chain_cmp {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_arith_chain_cmp_raw(
                             raw, field, arith_ops, *cmp_op, threshold,
@@ -7544,7 +7512,7 @@ fn real_main() {
                     let field_refs: Vec<&str> = field_names.iter().map(|s| s.as_str()).collect();
                     let cmp_spec: Vec<(usize, BinOp, f64)> = cmps.iter().map(|(f, op, n)| (field_idx[f], *op, *n)).collect();
                     let mut vals_buf: Vec<f64> = vec![0.0; field_names.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_compound_field_cmp_raw(
                             raw, &field_refs, &cmp_spec, *conjunct, &mut vals_buf,
@@ -7564,7 +7532,7 @@ fn real_main() {
                     })
                 } else if let Some((ref sb_field, ref sb_name, ref sb_arg)) = field_str_builtin {
                     let arg_bytes = sb_arg.as_bytes();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_str_builtin_raw(raw, sb_field, |content| {
                             match sb_name.as_str() {
@@ -7706,7 +7674,7 @@ fn real_main() {
                     })
                 } else if let Some((ref fia_field, ref fia_search, fia_is_rindex, fia_op, fia_n)) = field_index_arith {
                     let search_bytes = fia_search.as_bytes();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_index_arith_raw(
                             raw, fia_field, search_bytes, fia_is_rindex, fia_op, fia_n,
@@ -7739,7 +7707,7 @@ fn real_main() {
                         ft_pattern.clone()
                     };
                     if let Ok(re) = regex::Regex::new(&re_pattern) {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let outcome = apply_field_test_raw(raw, ft_field, &re, |bytes| {
                                 emit_raw_ln!(&mut compact_buf, bytes);
@@ -7756,7 +7724,7 @@ fn real_main() {
                         })
                     } else {
                         // Regex compilation failed — fallback to JIT
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                             process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -7778,7 +7746,7 @@ fn real_main() {
                     };
                     if let Ok(re) = regex::Regex::new(&re_pattern) {
                         let repl = gs_replacement.as_str();
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let outcome = apply_field_gsub_raw(
                                 raw,
@@ -7814,7 +7782,7 @@ fn real_main() {
                             Ok(())
                         })
                     } else {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                             process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -7836,7 +7804,7 @@ fn real_main() {
                     };
                     if let Ok(re) = regex::Regex::new(&re_pattern) {
                         let repl = cg_replacement.as_str();
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let outcome = apply_field_case_gsub_raw(
                                 raw, cg_field, cg_upper, &re, repl, cg_global,
@@ -7867,7 +7835,7 @@ fn real_main() {
                             Ok(())
                         })
                     } else {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                             process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -7877,7 +7845,7 @@ fn real_main() {
                 } else if let Some((ref ct_field, ct_upper, ref ct_pattern)) = field_case_test {
                     // .field | ascii_case | test("regex") — case convert + regex test → true/false
                     if let Ok(re) = regex::Regex::new(ct_pattern) {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let outcome = apply_field_case_test_raw(raw, ct_field, ct_upper, &re, |bytes| {
                                 compact_buf.extend_from_slice(bytes);
@@ -7894,7 +7862,7 @@ fn real_main() {
                             Ok(())
                         })
                     } else {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                             process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -7904,7 +7872,7 @@ fn real_main() {
                 } else if let Some((ref sc_field, ref sc_pattern)) = field_scan {
                     // .field | scan("regex") — raw byte regex scan, multiple outputs per input
                     if let Ok(re) = regex::Regex::new(sc_pattern) {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let outcome = apply_field_scan_raw(raw, sc_field, &re, |_content, caps| {
                                 if caps.len() > 1 {
@@ -7951,7 +7919,7 @@ fn real_main() {
                             Ok(())
                         })
                     } else {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                             process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -7973,7 +7941,7 @@ fn real_main() {
                     };
                     if let Ok(re) = regex::Regex::new(&re_pattern) {
                         let capture_names: Vec<Option<String>> = re.capture_names().map(|n| n.map(|s| s.to_string())).collect();
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let outcome = apply_field_match_raw(raw, fm_field, &re, |content, caps| {
                                 let m = caps.get(0).unwrap();
@@ -8047,7 +8015,7 @@ fn real_main() {
                             Ok(())
                         })
                     } else {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                             process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -8085,7 +8053,7 @@ fn real_main() {
                             buf.extend_from_slice(b"\":\"");
                             key_prefixes.push(buf);
                         }
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let outcome = apply_field_match_raw(raw, fc_field, &re, |_content, caps| {
                                 compact_buf.push(b'{');
@@ -8115,7 +8083,7 @@ fn real_main() {
                             Ok(())
                         })
                     } else {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                             process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -8124,7 +8092,7 @@ fn real_main() {
                     }
                 } else if let Some((ref ff_field, ref ff_format)) = field_format {
                     // .field | @text / @json / @base64 / @uri / @html — raw byte format
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_format_raw(raw, ff_field, |val, content, clean| {
                             match (ff_format.as_str(), content) {
@@ -8192,7 +8160,7 @@ fn real_main() {
                     })
                 } else if let Some((ref lt_field, ref lt_prefix, ref lt_arith_ops)) = field_ltrimstr_tonumber {
                     let prefix_bytes = lt_prefix.as_bytes();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_ltrimstr_tonumber_raw(
                             raw, lt_field, prefix_bytes, lt_arith_ops,
@@ -8230,7 +8198,7 @@ fn real_main() {
                     } else {
                         suffix.as_bytes().to_vec()
                     };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_str_concat_raw(raw, sc_field, |content| {
                             compact_buf.push(b'"');
@@ -8263,7 +8231,7 @@ fn real_main() {
                         if *is_lit { Some(json_escape_bytes(s.as_bytes())) } else { None }
                     }).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if raw[0] != b'{' {
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -8318,7 +8286,7 @@ fn real_main() {
                     let escaped_sep = json_escape_bytes(sep_bytes);
                     let mut ranges = vec![(0usize, 0usize); all_fields.len()];
                     let mut num_buf = Vec::<u8>::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if raw[0] != b'{' {
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -8379,7 +8347,7 @@ fn real_main() {
                         }
                     }).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if raw[0] != b'{' {
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -8481,7 +8449,7 @@ fn real_main() {
                         }
                     }
                     let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &field_names, &mut ranges_buf) {
                             // Validate every plain-Field (raw-copy) part is actually a
@@ -8560,7 +8528,7 @@ fn real_main() {
                     // select(.field cmp N): surface jq's "Cannot index ..." for
                     // non-object inputs (#199). null/missing field route through
                     // eval so jq's total-order rules drive the comparison.
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_select_cmp_raw(raw, field, *op, threshold, |record| {
                             emit_raw_ln!(&mut compact_buf, record);
@@ -8579,7 +8547,7 @@ fn real_main() {
                     // select(.field == null) or select(.field != null) — raw byte.
                     // Non-object inputs route through eval so the type error from
                     // `.field` surfaces (#199 sibling).
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_select_field_null_raw(raw, field, is_eq, |record| {
                             emit_raw_ln!(&mut compact_buf, record);
@@ -8595,7 +8563,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref field, ref arith_ops, ref cmp_op, threshold)) = select_arith_cmp {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_select_arith_cmp_raw(
                             raw, field, arith_ops, *cmp_op, threshold,
@@ -8614,7 +8582,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref field, ref op, ref val)) = select_str {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_select_str_raw(raw, field, *op, val, |record| {
                             emit_raw_ln!(&mut compact_buf, record);
@@ -8631,7 +8599,7 @@ fn real_main() {
                     })
                 } else if let Some((ref field, ref builtin, ref arg)) = select_str_test {
                     // select(.field | startswith/endswith/contains("str")) — raw byte test
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_select_str_test_raw(raw, field, builtin, arg, |record| {
                             emit_raw_ln!(&mut compact_buf, record);
@@ -8648,7 +8616,7 @@ fn real_main() {
                     })
                 } else if let Some((ref sc_field, ref sc_ops, ref sc_terminal)) = select_string_chain {
                     let mut tmp_str: Vec<u8> = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_select_string_chain_raw(
                             raw, sc_field, sc_ops, sc_terminal, &mut tmp_str,
@@ -8667,7 +8635,7 @@ fn real_main() {
                 } else if let Some((ref logic_op, ref str_conds)) = select_compound_str_test {
                     use jq_jit::ir::BinOp;
                     let is_and = matches!(logic_op, BinOp::And);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_select_compound_str_test_raw(
                             raw, is_and, str_conds,
@@ -8693,7 +8661,7 @@ fn real_main() {
                         None
                     }).collect();
                     let is_and = matches!(logic_op, BinOp::And);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_select_mixed_compound_raw(
                             raw, is_and, mixed_conds, &compiled_re,
@@ -8723,7 +8691,7 @@ fn real_main() {
                         rt_pattern.clone()
                     };
                     if let Ok(re) = regex::Regex::new(&re_pattern) {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let outcome = apply_field_test_raw(raw, rt_field, &re, |verdict| {
                                 if verdict == b"true" {
@@ -8741,7 +8709,7 @@ fn real_main() {
                             Ok(())
                         })
                     } else {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                             process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -8775,7 +8743,7 @@ fn real_main() {
                         let resolved = resolve_one_remap(rv_rexpr, &field_idx);
                         let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                         let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let mut matched: Option<bool> = None;
                             let outcome = apply_field_test_raw(raw, rv_field.as_str(), &re, |verdict| {
@@ -8815,7 +8783,7 @@ fn real_main() {
                             Ok(())
                         })
                     } else {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                             process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -8824,7 +8792,7 @@ fn real_main() {
                     }
                 } else if let Some((ref fields, ref op, threshold)) = select_nested_cmp {
                     let field_refs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_select_nested_cmp_raw(
                             raw, &field_refs, *op, threshold,
@@ -8844,7 +8812,7 @@ fn real_main() {
                     // .field // literal. `//` must not swallow type errors, so
                     // non-object, non-null inputs Bail to the eval path where
                     // `.field` raises "Cannot index ... with string" (#198).
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_alternative_raw(
                             raw,
@@ -8867,7 +8835,7 @@ fn real_main() {
                     })
                 } else if let Some((ref prim_field, ref fallback_field)) = field_field_alt {
                     // .field1 // .field2: same Bail discipline as field_alt (#198).
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_field_alternative_raw(
                             raw,
@@ -8926,7 +8894,7 @@ fn real_main() {
                         let cond_re: Option<regex::Regex> = if let CondRhs::Test(ref s) = br.cond_rhs {
                             regex::Regex::new(s).ok()
                         } else { None };
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             // Non-numeric comparison (null/str/bool): compare raw bytes
                             if is_non_numeric_cmp {
@@ -9219,7 +9187,7 @@ fn real_main() {
                     }).collect();
                     let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some(all_clean) = jq_jit::value::json_object_get_fields_raw_buf_classified(raw, 0, &field_refs, &mut ranges_buf) {
                             let mut output = None;
@@ -9456,7 +9424,7 @@ fn real_main() {
                     })
                     } // end general path
                 } else if let Some((ref field, ref op, threshold, ref t_bytes, ref f_bytes)) = cmp_branch_lit {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_const_cmp_raw(raw, field, *op, threshold, |pass| {
                             compact_buf.extend_from_slice(if pass { t_bytes } else { f_bytes });
@@ -9473,7 +9441,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref field, ref arith_ops, ref cmp_op, threshold, ref t_bytes, ref f_bytes)) = arith_cmp_branch_lit {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_arith_chain_cmp_raw(
                             raw, field, arith_ops, *cmp_op, threshold,
@@ -9494,7 +9462,7 @@ fn real_main() {
                     })
                 } else if let Some((ref field, ref unary_op, ref cmp_op, threshold, ref t_bytes, ref f_bytes)) = field_unary_cmp_branch_lit {
                     use jq_jit::ir::BinOp;
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_unary_arith_raw(
                             raw, field, *unary_op, &[],
@@ -9536,7 +9504,7 @@ fn real_main() {
                     } else {
                         None
                     };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = match strfunc {
                             StrFuncCond::Test(_, _) => {
@@ -9591,7 +9559,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref field, is_eq_null, ref t_bytes, ref f_bytes)) = null_branch_lit {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_null_branch_lit_raw(
                             raw, field, is_eq_null, t_bytes, f_bytes, &mut compact_buf,
@@ -9631,7 +9599,7 @@ fn real_main() {
                         }
                         merge_bytes.push(b'}');
                     }
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_field_cmp_val_raw(raw, field, *op, cmp_val, |pass| {
@@ -9684,7 +9652,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some((ref f1, ref cmp_op, ref f2, ref t_bytes, ref f_bytes)) = field_field_cmp_branch {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_field_field_cmp_raw(raw, f1, f2, *cmp_op, |pass| {
                             compact_buf.extend_from_slice(if pass { t_bytes } else { f_bytes });
@@ -9709,7 +9677,7 @@ fn real_main() {
                     let then_idx = all_fields.iter().position(|f| *f == tf.as_str()).unwrap();
                     let else_idx = all_fields.iter().position(|f| *f == ef.as_str()).unwrap();
                     let mut ranges_buf = vec![(0usize, 0usize); all_fields.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_field_field_cmp_raw(raw, cf1, cf2, *cop, |pass| {
@@ -9765,7 +9733,7 @@ fn real_main() {
                     }
                     let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_field_field_cmp_raw(raw, cf1, cf2, *cop, |pass| {
@@ -9816,7 +9784,7 @@ fn real_main() {
                     }
                     let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_field_field_cmp_raw(raw, cf1, cf2, *cop, |pass| {
@@ -9874,7 +9842,7 @@ fn real_main() {
                     }
                     let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_field_cmp_val_raw(raw, cf, *cop, cv, |pass| {
@@ -9953,7 +9921,7 @@ fn real_main() {
                         .map(|rexpr| resolve_one_remap(rexpr, &field_idx))
                         .collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
                             // pass = None means jq's total-order is needed; bail to
@@ -10044,7 +10012,7 @@ fn real_main() {
                     let t_escaped: Vec<Option<Vec<u8>>> = t_parts.iter().map(|(is_lit, s)| if *is_lit { Some(escape_lit(s)) } else { None }).collect();
                     let f_escaped: Vec<Option<Vec<u8>>> = f_parts.iter().map(|(is_lit, s)| if *is_lit { Some(escape_lit(s)) } else { None }).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); all_fields.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_field_const_cmp_raw(raw, cmp_field, *cmp_op, threshold, |pass| {
@@ -10091,7 +10059,7 @@ fn real_main() {
                 } else if let Some((ref nf, ref nop, nth, ref sf, ref sop, ref sarg)) = select_num_str {
                     let re = if sop == "test" { regex::Regex::new(sarg).ok() } else { None };
                     let sarg_bytes = sarg.as_bytes();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_select_num_str_raw(
                             raw, nf, *nop, nth, sf, sop, sarg_bytes, re.as_ref(),
@@ -10121,7 +10089,7 @@ fn real_main() {
                     let field_refs: Vec<&str> = field_names.iter().map(|s| s.as_str()).collect();
                     let cmp_spec: Vec<(usize, BinOp, f64)> = cmps.iter().map(|(f, op, n)| (field_idx[f], *op, *n)).collect();
                     let mut vals_buf: Vec<f64> = vec![0.0; field_names.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_compound_field_cmp_raw(
                             raw, &field_refs, &cmp_spec, *conj, &mut vals_buf,
@@ -10156,7 +10124,7 @@ fn real_main() {
                     let cmp_spec: Vec<(usize, BinOp, f64)> = cmps.iter().map(|(f, op, n)| (cmp_field_idx[f], *op, *n)).collect();
                     let mut vals_buf: Vec<f64> = vec![0.0; field_names.len()];
                     let of = out_field.as_str();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_compound_field_cmp_raw(
@@ -10214,7 +10182,7 @@ fn real_main() {
                         (k.as_str(), remap_field_map[f.as_str()])
                     }).collect();
                     let mut remap_ranges_buf = vec![(0usize, 0usize); remap_fields.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_compound_field_cmp_raw(
@@ -10276,7 +10244,7 @@ fn real_main() {
                     let cmp_field_refs: Vec<&str> = cmp_field_names.iter().map(|s| s.as_str()).collect();
                     let cmp_spec: Vec<(usize, BinOp, f64)> = cmps.iter().map(|(f, op, n)| (cmp_field_idx[f], *op, *n)).collect();
                     let mut vals_buf: Vec<f64> = vec![0.0; cmp_field_names.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_compound_field_cmp_raw(
@@ -10337,7 +10305,7 @@ fn real_main() {
                     let cmp_field_refs: Vec<&str> = cmp_field_names.iter().map(|s| s.as_str()).collect();
                     let cmp_spec: Vec<(usize, BinOp, f64)> = cmps.iter().map(|(f, op, n)| (cmp_field_idx[f], *op, *n)).collect();
                     let mut vals_buf: Vec<f64> = vec![0.0; cmp_field_names.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut verdict: Option<bool> = None;
                         let outcome = apply_compound_field_cmp_raw(
@@ -10431,7 +10399,7 @@ fn real_main() {
                         }
                     }
                     let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &field_names, &mut ranges_buf) {
                             // Evaluate compound condition: get nums for condition fields
@@ -10494,7 +10462,7 @@ fn real_main() {
                     })
                 } else if let Some((ref shm_fields, shm_is_and)) = select_has_multi {
                     let field_refs: Vec<&str> = shm_fields.iter().map(|s| s.as_str()).collect();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let pass = if field_refs.len() == 1 {
                             json_object_has_key(raw, 0, field_refs[0]).unwrap_or(false)
@@ -10532,7 +10500,7 @@ fn real_main() {
                     let sel_idx = field_idx[sel_field];
                     let out_idx = field_idx[out_field];
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut handled = false;
                         if let Some(all_clean) = jq_jit::value::json_object_get_fields_raw_buf_classified(raw, 0, &field_refs, &mut ranges_buf) {
@@ -10574,7 +10542,7 @@ fn real_main() {
                     })
                 } else if let Some((ref sel_field, ref arith_ops, ref cmp_op, threshold, ref out_field)) = select_arith_cmp_field {
                     use jq_jit::ir::BinOp;
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some(mut val) = json_object_get_num(raw, 0, sel_field) {
                             for (aop, n) in arith_ops {
@@ -10616,7 +10584,7 @@ fn real_main() {
                     use jq_jit::ir::{BinOp, UnaryOp};
                     let is_string_op = matches!(uop, UnaryOp::AsciiDowncase | UnaryOp::AsciiUpcase);
                     let is_length = matches!(uop, UnaryOp::Length | UnaryOp::Utf8ByteLength);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some(val) = json_object_get_num(raw, 0, sel_field) {
                             let pass = match sel_op {
@@ -10769,7 +10737,7 @@ fn real_main() {
                     };
                     let obj_close: &[u8] = if use_pretty_buf { b"\n}\n" } else { b"}\n" };
                     let mut ranges_buf = vec![(0usize, 0usize); remap_fields.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         // Mirrors the cremap apply pattern (#373): only
                         // mark `handled` when the iteration both passes
@@ -10853,7 +10821,7 @@ fn real_main() {
                     };
                     let obj_close: &[u8] = if use_pretty_buf { b"\n}\n" } else { b"}\n" };
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut handled = false;
                         if let Some(val) = json_object_get_num(raw, 0, sel_field) {
@@ -10910,7 +10878,7 @@ fn real_main() {
                     let dk_idx = field_idx[dk_field];
                     let resolved_val = resolve_one_remap(dk_rexpr, &field_idx);
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some(val) = json_object_get_num(raw, 0, sel_field) {
                             let pass = match sel_op {
@@ -10976,7 +10944,7 @@ fn real_main() {
                         buf
                     }).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some(val) = json_object_get_num(raw, 0, sel_field) {
                             let pass = match sel_op {
@@ -11027,7 +10995,7 @@ fn real_main() {
                         .map(|rexpr| resolve_one_remap(rexpr, &field_idx))
                         .collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         // Mirrors the cremap apply pattern (#373): only
                         // mark `handled` when the iteration both passes
@@ -11087,7 +11055,7 @@ fn real_main() {
                         .map(|rexpr| resolve_one_remap(rexpr, &field_idx))
                         .collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         // Same Family A bail as the surrounding select_cmp_*
                         // sites (#377 / #379 / #381). Non-object input,
@@ -11177,7 +11145,7 @@ fn real_main() {
                         Some(resolve_one_remap(out_rexpr, &gen_field_idx))
                     } else { None };
                     let mut ranges_buf = vec![(0usize, 0usize); gen_field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         // Sibling of #359 / #363 / #365: each fused mode
                         // gates on a numeric select field; bail to generic
@@ -11338,7 +11306,7 @@ fn real_main() {
                         }
                     }
                     let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         // First check select condition via numeric field extraction
                         if let Some(val) = json_object_get_num(raw, 0, sel_field) {
@@ -11408,7 +11376,7 @@ fn real_main() {
                         if !idx.contains_key(f) { idx.insert(f, all_fields.len()); all_fields.push(f); }
                     }
                     let mut ranges_buf = vec![(0usize, 0usize); all_fields.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if out_is_separate {
                             // Fast path: first get comparison numbers only
@@ -11493,7 +11461,7 @@ fn real_main() {
                             _ => false,
                         }
                     };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let pass_opt = if raw.first() == Some(&b'{') {
                             if let Some((v1, v2)) = json_object_get_two_nums(raw, 0, sff_f1, sff_f2) {
@@ -11560,7 +11528,7 @@ fn real_main() {
                     };
                     let obj_close: &[u8] = if use_pretty_buf { b"\n}\n" } else { b"}\n" };
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut handled = false;
                         if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
@@ -11626,7 +11594,7 @@ fn real_main() {
                     let f1_idx = field_idx[sff_f1];
                     let f2_idx = field_idx[sff_f2];
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut handled = false;
                         if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
@@ -11698,7 +11666,7 @@ fn real_main() {
                     let f1_idx = field_idx[sff_f1];
                     let f2_idx = field_idx[sff_f2];
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut handled = false;
                         if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
@@ -11767,7 +11735,7 @@ fn real_main() {
                         .collect();
                     let is_and = matches!(conj, BinOp::And);
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
                             let mut pass = is_and;
@@ -11810,7 +11778,7 @@ fn real_main() {
                         e.push(b'"'); e.extend_from_slice(test_arg.as_bytes()); e.push(b'"');
                         Some(e)
                     } else { None };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         // #394 / #396: bail to generic on non-object input
                         // (jq raises type error) and on missing select field
@@ -11877,7 +11845,7 @@ fn real_main() {
                 } else if let Some((ref chain_field, ref chain_ops, ref chain_terminal)) = field_string_chain {
                     use jq_jit::interpreter::{StringChainOp, StringChainTerminal};
                     let mut tmp_str = Vec::<u8>::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, chain_field) {
                             let val = &raw[vs..ve];
@@ -12114,7 +12082,7 @@ fn real_main() {
                         }
                     }
                     let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         // #402: bail to generic for non-object input,
                         // missing fields, non-string cond field with
@@ -12227,7 +12195,7 @@ fn real_main() {
                         Some(e)
                     } else { None };
                     let mut ranges = vec![(0usize, 0usize); all_fields.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         // #400: bail to generic for shapes the inline emitter
                         // can't faithfully match. Same template as #398.
@@ -12300,7 +12268,7 @@ fn real_main() {
                         Some(e)
                     } else { None };
                     let mut ranges = vec![(0usize, 0usize); all_fields.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         // #398: bail to generic for shapes the inline emitter
                         // can't faithfully match. Same template as #396.
@@ -12352,7 +12320,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if is_length {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_is_length_raw(raw, &mut compact_buf);
                         if let RawApplyOutcome::Bail = outcome {
@@ -12370,7 +12338,7 @@ fn real_main() {
                     let mut keys_buf: Vec<(usize, usize)> = Vec::new();
                     let mut cached_output: Vec<u8> = Vec::new();
                     let mut cached_keys: Vec<Vec<u8>> = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_is_keys_raw(
                             raw, &mut cached_output, &mut cached_keys,
@@ -12388,7 +12356,7 @@ fn real_main() {
                     })
                 } else if is_keys_unsorted {
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -12414,7 +12382,7 @@ fn real_main() {
                 } else if let Some((ref kj_sep, kj_sorted)) = keys_join {
                     let sep_bytes = kj_sep.as_bytes();
                     let mut keys_buf = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if !json_object_keys_join_to_buf(raw, 0, sep_bytes, kj_sorted, &mut compact_buf, &mut keys_buf) {
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -12427,7 +12395,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some(ref hf) = has_field {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_has_field_raw(raw, hf, |bytes| {
                             emit_raw_ln!(&mut compact_buf, bytes);
@@ -12444,7 +12412,7 @@ fn real_main() {
                     })
                 } else if let Some((ref hm_fields, hm_is_and)) = has_multi {
                     let field_refs: Vec<&str> = hm_fields.iter().map(|s| s.as_str()).collect();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_has_multi_field_raw(raw, &field_refs, hm_is_and, |bytes| {
                             emit_raw_ln!(&mut compact_buf, bytes);
@@ -12460,7 +12428,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if is_type {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let _ = apply_is_type_raw(raw, &mut compact_buf);
                         if compact_buf.len() >= 1 << 17 {
@@ -12474,7 +12442,7 @@ fn real_main() {
                     let df_refs: Vec<&str> = sd_del_fields.iter().map(|s| s.as_str()).collect();
                     let single_del = sd_del_fields.len() == 1;
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some(val) = json_object_get_num(raw, 0, sd_field) {
                             let pass = match sd_op {
@@ -12528,7 +12496,7 @@ fn real_main() {
                     let cond_re: Option<regex::Regex> = if ss_op == "test" { regex::Regex::new(ss_arg).ok() } else { None };
                     let arg_bytes = ss_arg.as_bytes();
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, ss_field) {
                             let val = &raw[vs..ve];
@@ -12590,7 +12558,7 @@ fn real_main() {
                     // select(.field cmp N) | .+{key: literal, ...} — filter then merge
                     let merge_pairs: Vec<(String, Vec<u8>)> = sm_pairs.clone();
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some(val) = json_object_get_num(raw, 0, sm_field) {
                             let pass = match sm_op {
@@ -12629,7 +12597,7 @@ fn real_main() {
                     let cond_re: Option<regex::Regex> = if ssm_op == "test" { regex::Regex::new(ssm_arg).ok() } else { None };
                     let arg_bytes = ssm_arg.as_bytes();
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, ssm_field) {
                             let val = &raw[vs..ve];
@@ -12674,7 +12642,7 @@ fn real_main() {
                     })
                 } else if let Some(ref df) = del_field {
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -12708,7 +12676,7 @@ fn real_main() {
                 } else if let Some(ref dfs) = del_fields {
                     let df_refs: Vec<&str> = dfs.iter().map(|s| s.as_str()).collect();
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -12741,7 +12709,7 @@ fn real_main() {
                     })
                 } else if let Some(ref merge_pairs) = obj_merge_lit {
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let (target_buf, is_pretty) = if use_pretty_buf {
                             tmp.clear();
@@ -12770,7 +12738,7 @@ fn real_main() {
                     let mut merge_pair = vec![(out_key.clone(), Vec::new())];
                     let nfield_refs: Vec<&str> = nfields.iter().map(|s| s.as_str()).collect();
                     let mut vals_buf = vec![0.0f64; nfield_refs.len()];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let (target_buf, is_pretty) = if use_pretty_buf {
                             tmp.clear();
@@ -12804,7 +12772,7 @@ fn real_main() {
                         .map(|(k, _)| (k.clone(), Vec::new()))
                         .collect();
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let nf = mf_refs.len();
                         let ok = if nf == 1 {
@@ -12865,7 +12833,7 @@ fn real_main() {
                     })
                 } else if is_collect_each {
                     // [.[]] — collect all values into array
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let save_len = compact_buf.len();
                         compact_buf.push(b'[');
@@ -12895,7 +12863,7 @@ fn real_main() {
                     // [.[] | . op N] — map each value with arithmetic
                     use jq_jit::ir::BinOp;
                     let op = *arith_op;
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let save_len = compact_buf.len();
                         compact_buf.push(b'[');
@@ -12932,7 +12900,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some(ref sel_type) = collect_each_select_type {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_collect_each_select_type_raw(raw, sel_type, &mut compact_buf);
                         if let RawApplyOutcome::Bail = outcome {
@@ -12948,7 +12916,7 @@ fn real_main() {
                 } else if let Some((ref cmp_op, cmp_n)) = collect_each_select_cmp {
                     // [.[] | select(. cmp N)] — collect values passing numeric comparison
                     let op = *cmp_op;
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let save_len = compact_buf.len();
                         compact_buf.push(b'[');
@@ -12976,7 +12944,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some(ref first_type) = first_each_select_type {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_first_each_select_type_raw(raw, first_type, &mut compact_buf);
                         if let RawApplyOutcome::Bail = outcome {
@@ -12993,7 +12961,7 @@ fn real_main() {
                     // [.[] | select(. cmp N)] | length — count matching values
                     use jq_jit::ir::BinOp;
                     let op = *cmp_op2;
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let mut count: u64 = 0;
                         let ok = json_each_value_cb(raw, 0, |vs, ve| {
@@ -13026,7 +12994,7 @@ fn real_main() {
                     })
                 } else if let Some(ref ftl_field) = field_tostring_length {
                     // .field | tostring | length — raw byte fast path
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, ftl_field) {
                             let val = &raw[vs..ve];
@@ -13100,7 +13068,7 @@ fn real_main() {
                     })
                 } else if let Some(ref flt_field) = field_length_tostring {
                     // .field | length | tostring — raw byte fast path
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, flt_field) {
                             let val = &raw[vs..ve];
@@ -13178,7 +13146,7 @@ fn real_main() {
                     // [.x, .y] | sort — raw byte fast path
                     let fields: Vec<&str> = vec![sf1.as_str(), sf2.as_str()];
                     let mut ranges_buf = vec![(0usize, 0usize); 2];
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if json_object_get_fields_raw_buf(raw, 0, &fields, &mut ranges_buf) {
                             if let (Some(a), Some(b)) = (
@@ -13207,7 +13175,7 @@ fn real_main() {
                     })
                 } else if is_each {
                     if use_pretty_buf {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             // A non-canonical number in any element must be
                             // re-rendered through Value; bail to the generic
@@ -13226,7 +13194,7 @@ fn real_main() {
                             Ok(())
                         })
                     } else {
-                        json_stream_raw(&input_str, |start, end| {
+                        json_stream_raw(&input_str, framing, |start, end| {
                             let raw = &input_bytes[start..end];
                             if !json_each_value_raw(raw, 0, &mut compact_buf) {
                                 let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -13243,7 +13211,7 @@ fn real_main() {
                     // Number canonicalisation (#598) is handled inside
                     // apply_each_type_filter_raw — it bails per-value when
                     // a matched value contains a non-canonical literal.
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_each_type_filter_raw(raw, type_name, &mut compact_buf);
                         if let RawApplyOutcome::Bail = outcome {
@@ -13259,7 +13227,7 @@ fn real_main() {
                 } else if is_sort_keys {
                     let mut pairs_buf: Vec<(usize, usize, usize, usize)> = Vec::new();
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -13286,7 +13254,7 @@ fn real_main() {
                     })
                 } else if is_to_entries {
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if use_pretty_buf {
                             tmp.clear();
@@ -13310,7 +13278,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some(ref te_interp_parts) = to_entries_each_interp {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_to_entries_each_interp_raw(raw, te_interp_parts, &mut compact_buf);
                         if let RawApplyOutcome::Bail = outcome {
@@ -13324,7 +13292,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else if let Some(ref rte_pairs) = remap_to_entries {
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_remap_to_entries_raw(raw, rte_pairs, &mut compact_buf);
                         if let RawApplyOutcome::Bail = outcome {
@@ -13348,7 +13316,7 @@ fn real_main() {
                         BinOp::Ne => b'!',
                         _ => b'>',
                     };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_with_entries_select_raw(raw, cmp_byte, we_threshold, &mut compact_buf);
                         if let RawApplyOutcome::Bail = outcome {
@@ -13364,7 +13332,7 @@ fn real_main() {
                 } else if let Some(ref wed_keys) = with_entries_del {
                     let key_refs: Vec<&str> = wed_keys.iter().map(|s| s.as_str()).collect();
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let (target_buf, is_pretty) = if use_pretty_buf {
                             tmp.clear();
@@ -13390,7 +13358,7 @@ fn real_main() {
                     })
                 } else if let Some(ref type_name) = with_entries_type {
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let (target_buf, is_pretty) = if use_pretty_buf {
                             tmp.clear();
@@ -13416,7 +13384,7 @@ fn real_main() {
                     })
                 } else if let Some((ref test_op, ref test_arg)) = with_entries_key_str {
                     let mut tmp = Vec::new();
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let (target_buf, is_pretty) = if use_pretty_buf {
                             tmp.clear();
@@ -13442,7 +13410,7 @@ fn real_main() {
                     })
                 } else if is_with_entries_tostring {
                     let mut tmp = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let (target_buf, is_pretty) = if use_pretty_buf {
                             tmp.clear();
@@ -13469,7 +13437,7 @@ fn real_main() {
                 } else if let Some((ref wop, wn)) = walk_num_op {
                     use jq_jit::ir::BinOp;
                     let op_byte = match wop { BinOp::Add => b'+', BinOp::Sub => b'-', BinOp::Mul => b'*', BinOp::Div => b'/', _ => b'+' };
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let save_len = compact_buf.len();
                         if walk_json_transform_nums(&mut compact_buf, raw, op_byte, wn) {
@@ -13488,7 +13456,7 @@ fn real_main() {
                 // NOTE: is_tojson_fromjson not used on stdin — input may contain nan/inf
                 } else if is_tojson {
                     // tojson: single-pass compact + escape
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         if raw_contains_unicode_escape(raw) {
                             // The raw copy can't reproduce jq's `\u` normalisation
@@ -13518,7 +13486,7 @@ fn real_main() {
                         inner_key_prefixes.push(prefix);
                     }
                     let mut inner_buf: Vec<u8> = Vec::with_capacity(256);
-                    json_stream_raw(&input_str, |start, end| {
+                    json_stream_raw(&input_str, framing, |start, end| {
                         let raw = &input_bytes[start..end];
                         let outcome = apply_remap_tojson_raw(
                             raw, rt_pairs, &inner_key_prefixes, &mut inner_buf,
@@ -13564,6 +13532,7 @@ fn real_main() {
                         Ok(())
                     })
                 };
+                let parse_result = parse_result.and_then(|()| input_error.map_or(Ok(()), |e| Err(anyhow::Error::msg(e))));
                 if let Err(e) = parse_result {
                     // jq parses the document stream lazily and emits each valid
                     // document's result before it reaches a malformed token, then
@@ -13594,8 +13563,7 @@ fn real_main() {
             )));
             // Handle "-" as stdin
             if file == "-" {
-                let mut s = String::new();
-                io::stdin().lock().read_to_string(&mut s).unwrap_or(0);
+                let mut s = read_stdin_lossy();
                 if jsonc && !raw_input {
                     jq_jit::value::strip_json_comments(&mut s);
                 }
@@ -13647,13 +13615,10 @@ fn real_main() {
                     eprintln!("jq: error: Could not mmap file {}: {}", file, e);
                     process::exit(2);
                 }));
-                // SAFETY: JSON is defined as UTF-8. Our parser validates structure
-                // byte-by-byte, so we skip the upfront O(n) UTF-8 validation which
-                // costs ~40% of total runtime on large files.
-                content = unsafe { std::str::from_utf8_unchecked(mmap.as_ref().unwrap()) };
+                content = &mmap.as_ref().unwrap()[..];
             } else {
                 mmap = None;
-                content = "";
+                content = &[][..];
             }
             let _ = &mmap; // keep mmap alive
             // --jsonc: the mmap is read-only, so comment blanking takes an
@@ -13661,20 +13626,25 @@ fn real_main() {
             // path stays zero-copy (#1141).
             let jsonc_owned;
             let content = if jsonc && !raw_input {
-                let mut s = content.to_string();
+                let mut s = String::from_utf8_lossy(content).into_owned();
                 jq_jit::value::strip_json_comments(&mut s);
                 jsonc_owned = s;
-                jsonc_owned.as_str()
+                jsonc_owned.as_bytes()
             } else {
                 content
             };
-            // The raw-byte fast paths copy input bytes to the output. Slurp and
-            // raw input build values instead, and `empty` emits nothing. #1161
-            let canon_owned = if slurp || raw_input || filter.is_empty() { None } else { canonicalize_input_escapes(content) };
-            let content = canon_owned.as_deref().unwrap_or(content);
+            // The raw-byte fast paths rely on well-formed, canonical input
+            // (#1159, #1161); `input_error` is reported after them. Slurp and
+            // raw input build values, so they only need valid UTF-8.
+            let input_check::Checked { text: content, framing, compact_lines, error: input_error } = if slurp || raw_input {
+                input_check::Checked { text: String::from_utf8_lossy(content), framing: Framing::Free, compact_lines: false, error: None }
+            } else {
+                input_check::prepare(content)
+            };
+            let content: &str = &content;
             let parse_result = if parallel_active && !slurp && !raw_input {
                 run_parallel_json_stream(
-                    content, parallel_jobs, &filter_str, &lib_dirs,
+                    content, framing, parallel_jobs, &filter_str, &lib_dirs,
                     memo_max_entries, par_fmt, &mut out, &exit_state, &mut had_error,
                 )
             } else if slurp {
@@ -13698,10 +13668,10 @@ fn real_main() {
                 slurp_values.extend(values);
                 Ok(())
             } else if filter.is_empty() {
-                // Empty fast path: just validate JSON structure, produce no output.
-                json_stream_raw(content, |_, _| Ok(()))
+                // Empty fast path: `prepare` already validated the input.
+                Ok(())
             } else if let Some(ref lit) = literal_output {
-                json_stream_raw(content, |_, _| {
+                json_stream_raw(content, framing, |_, _| {
                     compact_buf.extend_from_slice(lit);
                     compact_buf.push(b'\n');
                     if compact_buf.len() >= 1 << 17 {
@@ -13711,7 +13681,7 @@ fn real_main() {
                     Ok(())
                 })
             } else if let Some(ref ifo) = input_free_output {
-                json_stream_raw(content, |_, _| {
+                json_stream_raw(content, framing, |_, _| {
                     for line in ifo {
                         compact_buf.extend_from_slice(line);
                         compact_buf.push(b'\n');
@@ -13727,7 +13697,7 @@ fn real_main() {
                 let aff_refs: Vec<&str> = aff_fields.iter().map(|s| s.as_str()).collect();
                 let is_csv = aff_format == "csv";
                 let mut ranges_buf = vec![(0usize, 0usize); aff_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &aff_refs, &mut ranges_buf) {
                         let mut has_escapes = false;
@@ -13788,7 +13758,7 @@ fn real_main() {
                 let is_csv = rcf_format == "csv";
                 let sep = if is_csv { b',' } else { b'\t' };
                 let mut ranges_buf = vec![(0usize, 0usize); rcf_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &rcf_refs, &mut ranges_buf) {
                         // Bail to the generic path if any field is a nested array/object —
@@ -13854,7 +13824,7 @@ fn real_main() {
                 })
             } else if let Some(ref rev_field) = field_str_reverse {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_str_reverse_raw(raw, rev_field, |inner| {
                         if !inner.contains(&b'\\') && inner.iter().all(|&b| b < 0x80) {
@@ -13891,7 +13861,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let split_bytes = srj_split.as_bytes();
                 let join_escaped = json_escape_bytes(srj_join.as_bytes());
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, srj_field) {
                         let val = &raw[vs..ve];
@@ -13960,7 +13930,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let split_bytes = csj_split.as_bytes();
                 let join_escaped = json_escape_bytes(csj_join.as_bytes());
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, csj_field) {
                         let val = &raw[vs..ve];
@@ -14036,7 +14006,7 @@ fn real_main() {
                 // .field | ascii_upcase/downcase | split(s) | .[N] — file path
                 let split_bytes = csn_sep.as_bytes();
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, csn_field) {
                         let val = &raw[vs..ve];
@@ -14098,7 +14068,7 @@ fn real_main() {
                 // .field | ascii_upcase/downcase | split(s) — case + split to JSON array (stdin)
                 let content_bytes = content.as_bytes();
                 let split_bytes = cs_sep.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, cs_field) {
                         let val = &raw[vs..ve];
@@ -14182,7 +14152,7 @@ fn real_main() {
                 let split_bytes = fsj_split.as_bytes();
                 let single_split = if split_bytes.len() == 1 { Some(split_bytes[0]) } else { None };
                 let escaped_join = json_escape_bytes(fsj_join.as_bytes());
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, fsj_field) {
                         let val = &raw[vs..ve];
@@ -14233,7 +14203,7 @@ fn real_main() {
                 let split_bytes = ssj_split.as_bytes();
                 let single_split = if split_bytes.len() == 1 { Some(split_bytes[0]) } else { None };
                 let escaped_join = json_escape_bytes(ssj_join.as_bytes());
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, ssj_field) {
                         let val = &raw[vs..ve];
@@ -14295,7 +14265,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let delim_bytes = sf_delim.as_bytes();
                 let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sf_field) {
                         let val = &raw[vs..ve];
@@ -14335,7 +14305,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let delim_bytes = sl_delim.as_bytes();
                 let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sl_field) {
                         let val = &raw[vs..ve];
@@ -14384,7 +14354,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let delim_bytes = slt_delim.as_bytes();
                 let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, slt_field) {
                         let val = &raw[vs..ve];
@@ -14438,7 +14408,7 @@ fn real_main() {
                 let delim_bytes = snt_delim.as_bytes();
                 let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
                 let target_idx = snt_idx as usize;
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, snt_field) {
                         let val = &raw[vs..ve];
@@ -14493,7 +14463,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let delim_bytes = sn_delim.as_bytes();
                 let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sn_field) {
                         let val = &raw[vs..ve];
@@ -14552,7 +14522,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let delim_bytes = sc_delim.as_bytes();
                 let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sc_field) {
                         let val = &raw[vs..ve];
@@ -14624,7 +14594,7 @@ fn real_main() {
                 let mut ibuf = itoa::Buffer::new();
                 let use_float = !spl_arith_ops.is_empty();
                 let mut ryu_buf = ryu::Buffer::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, spl_field) {
                         let val = &raw[vs..ve];
@@ -14678,7 +14648,7 @@ fn real_main() {
                 let delim_bytes = slc_delim.as_bytes();
                 let single_delim = if delim_bytes.len() == 1 { Some(delim_bytes[0]) } else { None };
                 let threshold_i = slc_threshold as i64;
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, slc_field) {
                         let val = &raw[vs..ve];
@@ -14720,7 +14690,7 @@ fn real_main() {
             } else if let Some((ref sol_field, ref sol_op, ref sol_arg)) = field_strop_length {
                 let content_bytes = content.as_bytes();
                 let mut ibuf = itoa::Buffer::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sol_field) {
                         let val = &raw[vs..ve];
@@ -14776,7 +14746,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let threshold = flc_n as usize;
                 let threshold_f = flc_n;
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, flc_field) {
                         let val = &raw[vs..ve];
@@ -14819,7 +14789,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let threshold = slc_n as usize;
                 let threshold_f = slc_n;
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, slc_field) {
                         let cond_val = &raw[vs..ve];
@@ -14887,7 +14857,7 @@ fn real_main() {
                     vec![slcf_cond.as_str(), slcf_out.as_str()]
                 };
                 let mut ranges_buf = vec![(0usize, 0usize); fields.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some(all_clean) = jq_jit::value::json_object_get_fields_raw_buf_classified(raw, 0, &fields, &mut ranges_buf) {
                         let cond_range = ranges_buf[0];
@@ -14939,7 +14909,7 @@ fn real_main() {
                 let then_idx = all_fields.iter().position(|f| *f == ilcf_then.as_str()).unwrap();
                 let else_idx = all_fields.iter().position(|f| *f == ilcf_else.as_str()).unwrap();
                 let mut ranges_buf = vec![(0usize, 0usize); all_fields.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &all_fields, &mut ranges_buf) {
                         let cond_range = ranges_buf[0];
@@ -14993,7 +14963,7 @@ fn real_main() {
                 }
                 let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_field_unary_arith_raw(
@@ -15058,7 +15028,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let fields: Vec<&str> = vec![m2_f1.as_str(), m2_f2.as_str()];
                 let mut ranges_buf = vec![(0usize, 0usize); 2];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &fields, &mut ranges_buf) {
                         if let (Some(a), Some(b)) = (
@@ -15086,7 +15056,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let fields: Vec<&str> = vec![mm_f1.as_str(), mm_f2.as_str()];
                 let mut ranges_buf = vec![(0usize, 0usize); 2];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &fields, &mut ranges_buf) {
                         if let (Some(a), Some(b)) = (
@@ -15115,7 +15085,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let field_refs: Vec<&str> = mm_fields.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
                         let mut result: Option<f64> = None;
@@ -15152,7 +15122,7 @@ fn real_main() {
                 })
             } else if let Some((ref sl_field, sl_from, sl_to)) = field_slice {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, sl_field) {
                         let val = &raw[vs..ve];
@@ -15206,7 +15176,7 @@ fn real_main() {
                 let key_idx = field_idx[dk_key.as_str()];
                 let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     // The key is a string (emitted verbatim) and the value goes
                     // through `emit_resolved_value`, which canonicalises any
@@ -15281,7 +15251,7 @@ fn real_main() {
                     buf.extend_from_slice(b"\": ");
                     buf
                 }).collect();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
                         let (ks, ke) = ranges_buf[key_idx];
@@ -15325,7 +15295,7 @@ fn real_main() {
             } else if let Some((ref fu_field, ref fu_op, fu_n)) = field_update_num {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15351,7 +15321,7 @@ fn real_main() {
             } else if let Some((ref nc_field, ref nc_steps)) = field_update_num_chain {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15378,7 +15348,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let re = regex::Regex::new(gs_pattern).expect("invalid regex");
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15412,7 +15382,7 @@ fn real_main() {
             } else if let Some((ref sf_field, ref sf_sep)) = field_update_split_first {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15446,7 +15416,7 @@ fn real_main() {
             } else if let Some((ref sl_field, ref sl_sep)) = field_update_split_last {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15480,7 +15450,7 @@ fn real_main() {
             } else if let Some((ref tr_field, ref tr_str, tr_is_rtrim)) = field_update_trim {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15514,7 +15484,7 @@ fn real_main() {
             } else if let Some((ref us_field, us_from, us_to)) = field_update_slice {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15551,7 +15521,7 @@ fn real_main() {
                 let then_bytes = sm_then_bytes.as_slice();
                 let else_bytes = sm_else_bytes.as_slice();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15587,7 +15557,7 @@ fn real_main() {
                 let prefix_json = json_escape_bytes(sc_prefix.as_bytes());
                 let suffix_json = json_escape_bytes(sc_suffix.as_bytes());
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15621,7 +15591,7 @@ fn real_main() {
             } else if let Some(ref ul_field) = field_update_length {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15655,7 +15625,7 @@ fn real_main() {
             } else if let Some(ref ts_field) = field_update_tostring {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15689,7 +15659,7 @@ fn real_main() {
             } else if let Some((ref ut_field, ref ut_re)) = field_update_test {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15723,7 +15693,7 @@ fn real_main() {
             } else if let Some((ref faf_dest, ref faf_src, faf_op, faf_n)) = field_assign_field_arith {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let (target_buf, is_pretty) = if use_pretty_buf {
                         tmp.clear();
@@ -15752,7 +15722,7 @@ fn real_main() {
             } else if let Some((ref tf_dest, ref tf_src1, ref tf_src2, tf_op)) = field_assign_two_fields {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let (target_buf, is_pretty) = if use_pretty_buf {
                         tmp.clear();
@@ -15781,7 +15751,7 @@ fn real_main() {
             } else if let Some((ref scu_sel_field, scu_cmp_op, scu_threshold, ref scu_upd_field, scu_arith_op, scu_arith_val)) = select_cmp_then_update_num {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     match json_object_select_then_update_num(raw, 0, scu_sel_field, scu_cmp_op, scu_threshold, scu_upd_field, scu_arith_op, scu_arith_val, &mut tmp) {
                         Some(true) => {
@@ -15815,7 +15785,7 @@ fn real_main() {
                 let prefix_json = json_escape_bytes(scus_prefix.as_bytes());
                 let suffix_json = json_escape_bytes(scus_suffix.as_bytes());
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     match json_object_select_then_update_str_concat(raw, 0, scus_sel_field, scus_cmp_op, scus_threshold, scus_upd_field, &prefix_json, &suffix_json, &mut tmp) {
                         Some(true) => {
@@ -15847,7 +15817,7 @@ fn real_main() {
             } else if let Some((scu_logic, ref scu_conds, ref scu_upd_field, scu_arith_op, scu_arith_val)) = select_compound_then_update_num {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     match json_object_select_compound_then_update_num(raw, 0, scu_logic, scu_conds, scu_upd_field, scu_arith_op, scu_arith_val, &mut tmp) {
                         Some(true) => {
@@ -15879,7 +15849,7 @@ fn real_main() {
             } else if let Some((ref sstu_cond_field, ref sstu_test_type, ref sstu_test_arg, ref sstu_upd_field, sstu_arith_op, sstu_arith_val)) = select_str_then_update_num {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     match json_object_select_str_then_update_num(raw, 0, sstu_cond_field, sstu_test_type, sstu_test_arg, sstu_upd_field, sstu_arith_op, sstu_arith_val, &mut tmp) {
                         Some(true) => {
@@ -15911,7 +15881,7 @@ fn real_main() {
             } else if let Some((ref fa_set_field, ref fa_set_val)) = field_assign_const {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15937,7 +15907,7 @@ fn real_main() {
             } else if let Some((ref uc_field, uc_up)) = field_update_case {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -15973,7 +15943,7 @@ fn real_main() {
             } else if let Some(ref fa_field) = field_access {
                 // Field access fast path: extract a single field's raw bytes, no full parse.
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_access_raw(raw, fa_field, |bytes, clean| {
                         if clean {
@@ -15996,7 +15966,7 @@ fn real_main() {
             } else if let Some(ref nf) = nested_field {
                 let content_bytes = content.as_bytes();
                 let nf_refs: Vec<&str> = nf.iter().map(|s| s.as_str()).collect();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_nested_field_access_raw(raw, &nf_refs, |bytes| {
                         emit_raw_ln!(&mut compact_buf, bytes);
@@ -16027,7 +15997,7 @@ fn real_main() {
                 let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                 let resolved = resolve_remap_exprs_array(celems, &field_idx);
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_object_compute_raw(
                         raw,
@@ -16067,7 +16037,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let af_refs: Vec<&str> = af.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); af_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_full_object_fields_raw(
                         raw,
@@ -16111,7 +16081,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let mf_refs: Vec<&str> = mf.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); mf_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_multi_field_access_raw(
                         raw,
@@ -16142,7 +16112,7 @@ fn real_main() {
                 // `.field` surfaces (#199); null/missing field also detour because jq's
                 // total order rules drive the comparison (null<N=true, etc.).
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_select_cmp_raw(raw, field, *op, threshold, |record| {
                         emit_raw_ln!(&mut compact_buf, record);
@@ -16162,7 +16132,7 @@ fn real_main() {
                 // Non-object inputs route through eval so the type error from
                 // `.field` surfaces (#199 sibling).
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_select_field_null_raw(raw, field, is_eq, |record| {
                         emit_raw_ln!(&mut compact_buf, record);
@@ -16179,7 +16149,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, ref arith_ops, ref cmp_op, threshold)) = select_arith_cmp {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_select_arith_cmp_raw(
                         raw, field, arith_ops, *cmp_op, threshold,
@@ -16199,7 +16169,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, ref op, ref val)) = select_str {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_select_str_raw(raw, field, *op, val, |record| {
                         emit_raw_ln!(&mut compact_buf, record);
@@ -16216,7 +16186,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, ref builtin, ref arg)) = select_str_test {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_select_str_test_raw(raw, field, builtin, arg, |record| {
                         emit_raw_ln!(&mut compact_buf, record);
@@ -16234,7 +16204,7 @@ fn real_main() {
             } else if let Some((ref sc_field, ref sc_ops, ref sc_terminal)) = select_string_chain {
                 let content_bytes = content.as_bytes();
                 let mut tmp_str: Vec<u8> = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_select_string_chain_raw(
                         raw, sc_field, sc_ops, sc_terminal, &mut tmp_str,
@@ -16254,7 +16224,7 @@ fn real_main() {
                 use jq_jit::ir::BinOp;
                 let content_bytes = content.as_bytes();
                 let is_and = matches!(logic_op, BinOp::And);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_select_compound_str_test_raw(
                         raw, is_and, str_conds,
@@ -16281,7 +16251,7 @@ fn real_main() {
                     None
                 }).collect();
                 let is_and = matches!(logic_op, BinOp::And);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_select_mixed_compound_raw(
                         raw, is_and, mixed_conds, &compiled_re,
@@ -16311,7 +16281,7 @@ fn real_main() {
                 };
                 if let Ok(re) = regex::Regex::new(&re_pattern) {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let outcome = apply_field_test_raw(raw, rt_field, &re, |verdict| {
                             if verdict == b"true" {
@@ -16330,7 +16300,7 @@ fn real_main() {
                     })
                 } else {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                         process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -16361,7 +16331,7 @@ fn real_main() {
                     let resolved = resolve_one_remap(rv_rexpr, &field_idx);
                     let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                     let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let mut matched: Option<bool> = None;
                         let outcome = apply_field_test_raw(raw, rv_field.as_str(), &re, |verdict| {
@@ -16402,7 +16372,7 @@ fn real_main() {
                     })
                 } else {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                         process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -16412,7 +16382,7 @@ fn real_main() {
             } else if let Some((ref fields, ref op, threshold)) = select_nested_cmp {
                 let content_bytes = content.as_bytes();
                 let field_refs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_select_nested_cmp_raw(
                         raw, &field_refs, *op, threshold,
@@ -16430,7 +16400,7 @@ fn real_main() {
                 })
             } else if let Some((ref alt_field, ref fallback_bytes)) = field_alt {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_alternative_raw(
                         raw,
@@ -16453,7 +16423,7 @@ fn real_main() {
                 })
             } else if let Some((ref prim_field, ref fallback_field)) = field_field_alt {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_field_alternative_raw(
                         raw,
@@ -16504,7 +16474,7 @@ fn real_main() {
                     let cond_re: Option<regex::Regex> = if let CondRhs::Test(ref s) = br.cond_rhs {
                         regex::Regex::new(s).ok()
                     } else { None };
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         // Non-numeric comparison (null/str/bool/strfunc)
                         if is_non_numeric_cmp {
@@ -16783,7 +16753,7 @@ fn real_main() {
                 }).collect();
                 let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some(all_clean) = jq_jit::value::json_object_get_fields_raw_buf_classified(raw, 0, &field_refs, &mut ranges_buf) {
                         let mut output = None;
@@ -17012,7 +16982,7 @@ fn real_main() {
                 } // end general path
             } else if let Some((ref field, ref op, threshold, ref t_bytes, ref f_bytes)) = cmp_branch_lit {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_const_cmp_raw(raw, field, *op, threshold, |pass| {
                         compact_buf.extend_from_slice(if pass { t_bytes } else { f_bytes });
@@ -17030,7 +17000,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, ref arith_ops, ref cmp_op, threshold, ref t_bytes, ref f_bytes)) = arith_cmp_branch_lit {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_arith_chain_cmp_raw(
                         raw, field, arith_ops, *cmp_op, threshold,
@@ -17052,7 +17022,7 @@ fn real_main() {
             } else if let Some((ref field, ref unary_op, ref cmp_op, threshold, ref t_bytes, ref f_bytes)) = field_unary_cmp_branch_lit {
                 use jq_jit::ir::BinOp;
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_unary_arith_raw(
                         raw, field, *unary_op, &[],
@@ -17090,7 +17060,7 @@ fn real_main() {
                     None
                 };
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = match strfunc {
                         StrFuncCond::Test(_, _) => {
@@ -17142,7 +17112,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, is_eq_null, ref t_bytes, ref f_bytes)) = null_branch_lit {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_null_branch_lit_raw(
                         raw, field, is_eq_null, t_bytes, f_bytes, &mut compact_buf,
@@ -17181,7 +17151,7 @@ fn real_main() {
                     merge_bytes.push(b'}');
                 }
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_field_cmp_val_raw(raw, field, *op, cmp_val, |pass| {
@@ -17235,7 +17205,7 @@ fn real_main() {
                 })
             } else if let Some((ref f1, ref cmp_op, ref f2, ref t_bytes, ref f_bytes)) = field_field_cmp_branch {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_field_cmp_raw(raw, f1, f2, *cmp_op, |pass| {
                         compact_buf.extend_from_slice(if pass { t_bytes } else { f_bytes });
@@ -17259,7 +17229,7 @@ fn real_main() {
                 let then_idx = all_fields.iter().position(|f| *f == tf.as_str()).unwrap();
                 let else_idx = all_fields.iter().position(|f| *f == ef.as_str()).unwrap();
                 let mut ranges_buf = vec![(0usize, 0usize); all_fields.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_field_field_cmp_raw(raw, cf1, cf2, *cop, |pass| {
@@ -17314,7 +17284,7 @@ fn real_main() {
                 }
                 let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_field_field_cmp_raw(raw, cf1, cf2, *cop, |pass| {
@@ -17364,7 +17334,7 @@ fn real_main() {
                 }
                 let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_field_field_cmp_raw(raw, cf1, cf2, *cop, |pass| {
@@ -17421,7 +17391,7 @@ fn real_main() {
                 }
                 let field_refs: Vec<&str> = all_fields.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_field_cmp_val_raw(raw, cf, *cop, cv, |pass| {
@@ -17499,7 +17469,7 @@ fn real_main() {
                     .map(|rexpr| resolve_one_remap(rexpr, &field_idx))
                     .collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
                         let pass: Option<bool> = match iacond {
@@ -17587,7 +17557,7 @@ fn real_main() {
                 let t_escaped: Vec<Option<Vec<u8>>> = t_parts.iter().map(|(is_lit, s)| if *is_lit { Some(escape_lit(s)) } else { None }).collect();
                 let f_escaped: Vec<Option<Vec<u8>>> = f_parts.iter().map(|(is_lit, s)| if *is_lit { Some(escape_lit(s)) } else { None }).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); all_fields.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_field_const_cmp_raw(raw, cmp_field, *cmp_op, threshold, |pass| {
@@ -17635,7 +17605,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let re = if sop == "test" { regex::Regex::new(sarg).ok() } else { None };
                 let sarg_bytes = sarg.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_select_num_str_raw(
                         raw, nf, *nop, nth, sf, sop, sarg_bytes, re.as_ref(),
@@ -17665,7 +17635,7 @@ fn real_main() {
                 let field_refs: Vec<&str> = field_names.iter().map(|s| s.as_str()).collect();
                 let cmp_spec: Vec<(usize, BinOp, f64)> = cmps.iter().map(|(f, op, n)| (field_idx[f], *op, *n)).collect();
                 let mut vals_buf: Vec<f64> = vec![0.0; field_names.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_compound_field_cmp_raw(
                         raw, &field_refs, &cmp_spec, *conj, &mut vals_buf,
@@ -17700,7 +17670,7 @@ fn real_main() {
                 let cmp_spec: Vec<(usize, BinOp, f64)> = cmps.iter().map(|(f, op, n)| (cmp_field_idx[f], *op, *n)).collect();
                 let mut vals_buf: Vec<f64> = vec![0.0; field_names.len()];
                 let of = out_field.as_str();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_compound_field_cmp_raw(
@@ -17755,7 +17725,7 @@ fn real_main() {
                     (k.as_str(), remap_field_map[f.as_str()])
                 }).collect();
                 let mut remap_ranges_buf = vec![(0usize, 0usize); remap_fields.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_compound_field_cmp_raw(
@@ -17816,7 +17786,7 @@ fn real_main() {
                 let cmp_field_refs: Vec<&str> = cmp_field_names.iter().map(|s| s.as_str()).collect();
                 let cmp_spec: Vec<(usize, BinOp, f64)> = cmps.iter().map(|(f, op, n)| (cmp_field_idx[f], *op, *n)).collect();
                 let mut vals_buf: Vec<f64> = vec![0.0; cmp_field_names.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_compound_field_cmp_raw(
@@ -17877,7 +17847,7 @@ fn real_main() {
                 let cmp_field_refs: Vec<&str> = cmp_field_names.iter().map(|s| s.as_str()).collect();
                 let cmp_spec: Vec<(usize, BinOp, f64)> = cmps.iter().map(|(f, op, n)| (cmp_field_idx[f], *op, *n)).collect();
                 let mut vals_buf: Vec<f64> = vec![0.0; cmp_field_names.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut verdict: Option<bool> = None;
                     let outcome = apply_compound_field_cmp_raw(
@@ -17969,7 +17939,7 @@ fn real_main() {
                     }
                 }
                 let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &field_names, &mut ranges_buf) {
                         let pass = if is_and {
@@ -18032,7 +18002,7 @@ fn real_main() {
             } else if let Some((ref shm_fields, shm_is_and)) = select_has_multi {
                 let field_refs: Vec<&str> = shm_fields.iter().map(|s| s.as_str()).collect();
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let pass = if field_refs.len() == 1 {
                         json_object_has_key(raw, 0, field_refs[0]).unwrap_or(false)
@@ -18066,7 +18036,7 @@ fn real_main() {
                 let sel_idx = field_idx[sel_field];
                 let out_idx = field_idx[out_field];
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut handled = false;
                     if let Some(all_clean) = jq_jit::value::json_object_get_fields_raw_buf_classified(raw, 0, &field_refs, &mut ranges_buf) {
@@ -18105,7 +18075,7 @@ fn real_main() {
             } else if let Some((ref sel_field, ref arith_ops, ref cmp_op, threshold, ref out_field)) = select_arith_cmp_field {
                 use jq_jit::ir::BinOp;
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some(mut val) = json_object_get_num(raw, 0, sel_field) {
                         for (aop, n) in arith_ops {
@@ -18147,7 +18117,7 @@ fn real_main() {
                 let is_string_op = matches!(uop, UnaryOp::AsciiDowncase | UnaryOp::AsciiUpcase);
                 let is_length = matches!(uop, UnaryOp::Length | UnaryOp::Utf8ByteLength);
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some(val) = json_object_get_num(raw, 0, sel_field) {
                         let pass = match sel_op {
@@ -18295,7 +18265,7 @@ fn real_main() {
                 };
                 let obj_close: &[u8] = if use_pretty_buf { b"\n}\n" } else { b"}\n" };
                 let mut ranges_buf = vec![(0usize, 0usize); remap_fields.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     // Sibling fix to the stdin apply-site above (#381).
                     let mut handled = false;
@@ -18364,7 +18334,7 @@ fn real_main() {
                 };
                 let obj_close: &[u8] = if use_pretty_buf { b"\n}\n" } else { b"}\n" };
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     // Sibling fix to the stdin apply-site above (#373).
                     let mut handled = false;
@@ -18420,7 +18390,7 @@ fn real_main() {
                 let dk_idx = field_idx[dk_field];
                 let resolved_val = resolve_one_remap(dk_rexpr, &field_idx);
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some(val) = json_object_get_num(raw, 0, sel_field) {
                         let pass = match sel_op {
@@ -18485,7 +18455,7 @@ fn real_main() {
                     buf
                 }).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some(val) = json_object_get_num(raw, 0, sel_field) {
                         let pass = match sel_op {
@@ -18536,7 +18506,7 @@ fn real_main() {
                     .map(|rexpr| resolve_one_remap(rexpr, &field_idx))
                     .collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     // Sibling fix to the stdin apply-site above (#381).
                     let mut handled = false;
@@ -18589,7 +18559,7 @@ fn real_main() {
                     .map(|rexpr| resolve_one_remap(rexpr, &field_idx))
                     .collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     // Sibling fix to the stdin apply-site above (#381).
                     let mut handled = false;
@@ -18665,7 +18635,7 @@ fn real_main() {
                     Some(resolve_one_remap(out_rexpr, &gen_field_idx))
                 } else { None };
                 let mut ranges_buf = vec![(0usize, 0usize); gen_field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     // Sibling fix to the stdin apply-site above (#366).
                     let mut handled = false;
@@ -18810,7 +18780,7 @@ fn real_main() {
                     }
                 }
                 let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some(val) = json_object_get_num(raw, 0, sel_field) {
                         let pass = match sel_op {
@@ -18878,7 +18848,7 @@ fn real_main() {
                     if !idx.contains_key(f) { idx.insert(f, all_fields.len()); all_fields.push(f); }
                 }
                 let mut ranges_buf = vec![(0usize, 0usize); all_fields.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if out_is_separate {
                         if let Some((v1, v2)) = json_object_get_two_nums(raw, 0, sff_f1, sff_f2) {
@@ -18960,7 +18930,7 @@ fn real_main() {
                         _ => false,
                     }
                 };
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let pass_opt = if raw.first() == Some(&b'{') {
                         if let Some((v1, v2)) = json_object_get_two_nums(raw, 0, sff_f1, sff_f2) {
@@ -19021,7 +18991,7 @@ fn real_main() {
                 };
                 let obj_close: &[u8] = if use_pretty_buf { b"\n}\n" } else { b"}\n" };
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut handled = false;
                     if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
@@ -19081,7 +19051,7 @@ fn real_main() {
                 let f1_idx = field_idx[sff_f1];
                 let f2_idx = field_idx[sff_f2];
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut handled = false;
                     if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
@@ -19146,7 +19116,7 @@ fn real_main() {
                 let f1_idx = field_idx[sff_f1];
                 let f2_idx = field_idx[sff_f2];
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut handled = false;
                     if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
@@ -19215,7 +19185,7 @@ fn real_main() {
                     .collect();
                 let is_and = matches!(conj, BinOp::And);
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &field_refs, &mut ranges_buf) {
                         let mut pass = is_and;
@@ -19259,7 +19229,7 @@ fn real_main() {
                     e.push(b'"'); e.extend_from_slice(test_arg.as_bytes()); e.push(b'"');
                     Some(e)
                 } else { None };
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     // Sibling fix to the stdin apply-site above (#394 / #396).
                     let sel_range = if raw.first() == Some(&b'{') {
@@ -19319,7 +19289,7 @@ fn real_main() {
                 use jq_jit::interpreter::{StringChainOp, StringChainTerminal};
                 let content_bytes = content.as_bytes();
                 let mut tmp_str = Vec::<u8>::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, chain_field) {
                         let val = &raw[vs..ve];
@@ -19539,7 +19509,7 @@ fn real_main() {
                     }
                 }
                 let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     // Sibling fix to the stdin apply-site above (#402).
                     let mut handled = false;
@@ -19648,7 +19618,7 @@ fn real_main() {
                     Some(e)
                 } else { None };
                 let mut ranges = vec![(0usize, 0usize); all_fields.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     // Sibling fix to the stdin apply-site above (#400).
                     let mut handled = false;
@@ -19719,7 +19689,7 @@ fn real_main() {
                     Some(e)
                 } else { None };
                 let mut ranges = vec![(0usize, 0usize); all_fields.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     // Sibling fix to the stdin apply-site above (#398).
                     let mut handled = false;
@@ -19773,7 +19743,7 @@ fn real_main() {
                 let input_fields: Vec<&str> = remap.iter().map(|(_, f)| f.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); input_fields.len()];
                 if use_pretty_buf {
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let outcome = apply_full_object_fields_raw(
                             raw,
@@ -19816,7 +19786,7 @@ fn real_main() {
                         prefix.extend_from_slice(b"\":");
                         key_prefixes.push(prefix);
                     }
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let outcome = apply_full_object_fields_raw(
                             raw,
@@ -19862,7 +19832,7 @@ fn real_main() {
                 };
                 let obj_close: &[u8] = if use_pretty_buf { b"\n}\n" } else { b"}\n" };
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_object_compute_raw(
                         raw,
@@ -19904,7 +19874,7 @@ fn real_main() {
                     .map(|rexpr| resolve_one_remap(rexpr, &field_idx))
                     .collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_object_compute_raw(
                         raw,
@@ -19935,7 +19905,7 @@ fn real_main() {
                 // Falls back to normal JIT if fields are missing or non-numeric or
                 // the result is non-finite (jq raises on div-by-zero etc.).
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_binop_raw(raw, f1, f2, *op, |result| {
                         push_jq_number_bytes(&mut compact_buf, result);
@@ -19953,7 +19923,7 @@ fn real_main() {
                 })
             } else if let Some((ref f1, ref op1, ref f2, ref op2, const_val)) = two_field_binop_const {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_two_field_binop_const_raw(
                         raw, f1, f2, *op1, *op2, const_val,
@@ -19974,7 +19944,7 @@ fn real_main() {
                 })
             } else if let Some((ref f1, ref op, ref f2)) = field_binop_tostring {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_binop_raw(raw, f1, f2, *op, |result| {
                         compact_buf.push(b'"');
@@ -19998,7 +19968,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, ref uop)) = field_unary_num {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_unary_num_raw(raw, field, *uop, &mut compact_buf);
                     if let RawApplyOutcome::Bail = outcome {
@@ -20013,7 +19983,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, ref uop, ref arith_steps)) = field_unary_arith {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_unary_arith_raw(
                         raw, field, *uop, arith_steps,
@@ -20034,7 +20004,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, ref bop, cval, ref uop_opt, const_left)) = field_binop_const_unary {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_binop_const_unary_raw(
                         raw, field, *bop, cval, *uop_opt, const_left,
@@ -20055,7 +20025,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, ref ops)) = field_arith_chain {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_arith_chain_raw(raw, field, ops, |result| {
                         push_jq_number_bytes(&mut compact_buf, result);
@@ -20074,7 +20044,7 @@ fn real_main() {
             } else if let Some((ref field, ref ops)) = field_arith_tostring {
                 // .field arith_chain | tostring (file-mode)
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_arith_chain_raw(raw, field, ops, |result| {
                         compact_buf.push(b'"');
@@ -20102,7 +20072,7 @@ fn real_main() {
                 let field_refs: Vec<&str> = nfields.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); nf_count];
                 let mut vals_buf: Vec<f64> = vec![0.0; nf_count];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_numeric_expr_raw(
                         raw, &field_refs, arith, None,
@@ -20128,7 +20098,7 @@ fn real_main() {
                 let field_refs: Vec<&str> = nfields.iter().map(|s| s.as_str()).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); nf_count];
                 let mut vals_buf: Vec<f64> = vec![0.0; nf_count];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_numeric_expr_raw(
                         raw, &field_refs, arith, Some(math_op),
@@ -20150,7 +20120,7 @@ fn real_main() {
                 })
             } else if let Some((ref f1, ref cmp_op, ref f2)) = field_field_cmp {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_field_cmp_raw(raw, f1, f2, *cmp_op, |result| {
                         compact_buf.extend_from_slice(if result { b"true\n" } else { b"false\n" });
@@ -20167,7 +20137,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, ref cmp_op, cval)) = field_const_cmp {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_const_cmp_raw(raw, field, *cmp_op, cval, |result| {
                         compact_buf.extend_from_slice(if result { b"true\n" } else { b"false\n" });
@@ -20184,7 +20154,7 @@ fn real_main() {
                 })
             } else if let Some((ref field, ref arith_ops, ref cmp_op, threshold)) = arith_chain_cmp {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_arith_chain_cmp_raw(
                         raw, field, arith_ops, *cmp_op, threshold,
@@ -20216,7 +20186,7 @@ fn real_main() {
                 let cmp_spec: Vec<(usize, BinOp, f64)> = cmps.iter().map(|(f, op, n)| (field_idx[f], *op, *n)).collect();
                 let mut vals_buf: Vec<f64> = vec![0.0; field_names.len()];
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_compound_field_cmp_raw(
                         raw, &field_refs, &cmp_spec, *conjunct, &mut vals_buf,
@@ -20237,7 +20207,7 @@ fn real_main() {
             } else if let Some((ref sb_field, ref sb_name, ref sb_arg)) = field_str_builtin {
                 let arg_bytes = sb_arg.as_bytes();
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_str_builtin_raw(raw, sb_field, |content| {
                         match sb_name.as_str() {
@@ -20380,7 +20350,7 @@ fn real_main() {
             } else if let Some((ref fia_field, ref fia_search, fia_is_rindex, fia_op, fia_n)) = field_index_arith {
                 let content_bytes = content.as_bytes();
                 let search_bytes = fia_search.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_index_arith_raw(
                         raw, fia_field, search_bytes, fia_is_rindex, fia_op, fia_n,
@@ -20413,7 +20383,7 @@ fn real_main() {
                 };
                 if let Ok(re) = regex::Regex::new(&re_pattern) {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let outcome = apply_field_test_raw(raw, ft_field, &re, |bytes| {
                             emit_raw_ln!(&mut compact_buf, bytes);
@@ -20431,7 +20401,7 @@ fn real_main() {
                 } else {
                     // If for some reason we have a file path with invalid regex, fall through to JIT
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                         process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -20453,7 +20423,7 @@ fn real_main() {
                 if let Ok(re) = regex::Regex::new(&re_pattern) {
                     let repl = gs_replacement.as_str();
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let outcome = apply_field_gsub_raw(
                             raw,
@@ -20489,7 +20459,7 @@ fn real_main() {
                     })
                 } else {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                         process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -20512,7 +20482,7 @@ fn real_main() {
                 if let Ok(re) = regex::Regex::new(&re_pattern) {
                     let repl = cg_replacement.as_str();
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let outcome = apply_field_case_gsub_raw(
                             raw, cg_field, cg_upper, &re, repl, cg_global,
@@ -20544,7 +20514,7 @@ fn real_main() {
                     })
                 } else {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                         process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -20555,7 +20525,7 @@ fn real_main() {
                 // .field | ascii_case | test("regex") — case convert + regex test (stdin)
                 if let Ok(re) = regex::Regex::new(ct_pattern) {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let outcome = apply_field_case_test_raw(raw, ct_field, ct_upper, &re, |bytes| {
                             compact_buf.extend_from_slice(bytes);
@@ -20573,7 +20543,7 @@ fn real_main() {
                     })
                 } else {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                         process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -20584,7 +20554,7 @@ fn real_main() {
                 // .field | scan("regex") — raw byte regex scan (stdin)
                 if let Ok(re) = regex::Regex::new(sc_pattern) {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let outcome = apply_field_scan_raw(raw, sc_field, &re, |_content_str, caps| {
                             if caps.len() > 1 {
@@ -20632,7 +20602,7 @@ fn real_main() {
                     })
                 } else {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                         process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -20655,7 +20625,7 @@ fn real_main() {
                 if let Ok(re) = regex::Regex::new(&re_pattern) {
                     let capture_names: Vec<Option<String>> = re.capture_names().map(|n| n.map(|s| s.to_string())).collect();
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let outcome = apply_field_match_raw(raw, fm_field, &re, |content_str, caps| {
                             let m = caps.get(0).unwrap();
@@ -20729,7 +20699,7 @@ fn real_main() {
                     })
                 } else {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                         process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -20764,7 +20734,7 @@ fn real_main() {
                         key_prefixes.push(buf);
                     }
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let outcome = apply_field_match_raw(raw, fc_field, &re, |_content_str, caps| {
                             compact_buf.push(b'{');
@@ -20795,7 +20765,7 @@ fn real_main() {
                     })
                 } else {
                     let content_bytes = content.as_bytes();
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                         process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
@@ -20804,7 +20774,7 @@ fn real_main() {
                 }
             } else if let Some((ref ff_field, ref ff_format)) = field_format {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_format_raw(raw, ff_field, |val, content_no_quotes, clean| {
                         match (ff_format.as_str(), content_no_quotes) {
@@ -20866,7 +20836,7 @@ fn real_main() {
             } else if let Some((ref lt_field, ref lt_prefix, ref lt_arith_ops)) = field_ltrimstr_tonumber {
                 let prefix_bytes = lt_prefix.as_bytes();
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_ltrimstr_tonumber_raw(
                         raw, lt_field, prefix_bytes, lt_arith_ops,
@@ -20908,7 +20878,7 @@ fn real_main() {
                 } else {
                     suffix.as_bytes().to_vec()
                 };
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_field_str_concat_raw(raw, sc_field, |content| {
                         compact_buf.push(b'"');
@@ -20940,7 +20910,7 @@ fn real_main() {
                     if *is_lit { Some(json_escape_bytes(s.as_bytes())) } else { None }
                 }).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if raw[0] != b'{' {
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -20995,7 +20965,7 @@ fn real_main() {
                 let escaped_sep = json_escape_bytes(sep_bytes);
                 let mut ranges = vec![(0usize, 0usize); all_fields.len()];
                 let mut num_buf = Vec::<u8>::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if raw[0] != b'{' {
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -21052,7 +21022,7 @@ fn real_main() {
                     }
                 }).collect();
                 let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if raw[0] != b'{' {
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -21145,7 +21115,7 @@ fn real_main() {
                     }
                 }
                 let mut ranges_buf = vec![(0usize, 0usize); field_names.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &field_names, &mut ranges_buf) {
                         let mut needs_generic = false;
@@ -21215,7 +21185,7 @@ fn real_main() {
                 })
             } else if is_length {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_is_length_raw(raw, &mut compact_buf);
                     if let RawApplyOutcome::Bail = outcome {
@@ -21234,7 +21204,7 @@ fn real_main() {
                 let mut keys_buf: Vec<(usize, usize)> = Vec::new();
                 let mut cached_output: Vec<u8> = Vec::new();
                 let mut cached_keys: Vec<Vec<u8>> = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_is_keys_raw(
                         raw, &mut cached_output, &mut cached_keys,
@@ -21253,7 +21223,7 @@ fn real_main() {
             } else if is_keys_unsorted {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -21280,7 +21250,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let sep_bytes = kj_sep.as_bytes();
                 let mut keys_buf = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if !json_object_keys_join_to_buf(raw, 0, sep_bytes, kj_sorted, &mut compact_buf, &mut keys_buf) {
                         let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -21294,7 +21264,7 @@ fn real_main() {
                 })
             } else if let Some(ref hf) = has_field {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_has_field_raw(raw, hf, |bytes| {
                         emit_raw_ln!(&mut compact_buf, bytes);
@@ -21312,7 +21282,7 @@ fn real_main() {
             } else if let Some((ref hm_fields, hm_is_and)) = has_multi {
                 let field_refs: Vec<&str> = hm_fields.iter().map(|s| s.as_str()).collect();
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_has_multi_field_raw(raw, &field_refs, hm_is_and, |bytes| {
                         emit_raw_ln!(&mut compact_buf, bytes);
@@ -21329,7 +21299,7 @@ fn real_main() {
                 })
             } else if is_type {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let _ = apply_is_type_raw(raw, &mut compact_buf);
                     if compact_buf.len() >= 1 << 17 {
@@ -21343,7 +21313,7 @@ fn real_main() {
                 let single_del = sd_del_fields.len() == 1;
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some(val) = json_object_get_num(raw, 0, sd_field) {
                         let pass = match sd_op {
@@ -21395,7 +21365,7 @@ fn real_main() {
                 let arg_bytes = ss_arg.as_bytes();
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, ss_field) {
                         let val = &raw[vs..ve];
@@ -21445,7 +21415,7 @@ fn real_main() {
                 let merge_pairs: Vec<(String, Vec<u8>)> = sm_pairs.clone();
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some(val) = json_object_get_num(raw, 0, sm_field) {
                         let pass = match sm_op {
@@ -21484,7 +21454,7 @@ fn real_main() {
                 let arg_bytes = ssm_arg.as_bytes();
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, ssm_field) {
                         let val = &raw[vs..ve];
@@ -21530,7 +21500,7 @@ fn real_main() {
             } else if let Some(ref df) = del_field {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -21565,7 +21535,7 @@ fn real_main() {
                 let df_refs: Vec<&str> = dfs.iter().map(|s| s.as_str()).collect();
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -21599,7 +21569,7 @@ fn real_main() {
             } else if let Some(ref merge_pairs) = obj_merge_lit {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let (target_buf, is_pretty) = if use_pretty_buf {
                         tmp.clear();
@@ -21629,7 +21599,7 @@ fn real_main() {
                 let mut merge_pair = vec![(out_key.clone(), Vec::new())];
                 let nfield_refs: Vec<&str> = nfields.iter().map(|s| s.as_str()).collect();
                 let mut vals_buf = vec![0.0f64; nfield_refs.len()];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let (target_buf, is_pretty) = if use_pretty_buf {
                         tmp.clear();
@@ -21664,7 +21634,7 @@ fn real_main() {
                     .map(|(k, _)| (k.clone(), Vec::new()))
                     .collect();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let nf = mf_refs.len();
                     let ok = if nf == 1 {
@@ -21725,7 +21695,7 @@ fn real_main() {
                 })
             } else if is_collect_each {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let save_len = compact_buf.len();
                     compact_buf.push(b'[');
@@ -21756,7 +21726,7 @@ fn real_main() {
                 use jq_jit::ir::BinOp;
                 let op = *arith_op;
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let save_len = compact_buf.len();
                     compact_buf.push(b'[');
@@ -21794,7 +21764,7 @@ fn real_main() {
                 })
             } else if let Some(ref sel_type) = collect_each_select_type {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_collect_each_select_type_raw(raw, sel_type, &mut compact_buf);
                     if let RawApplyOutcome::Bail = outcome {
@@ -21811,7 +21781,7 @@ fn real_main() {
                 // [.[] | select(. cmp N)] — collect values passing comparison (stdin)
                 let op = *cmp_op;
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let save_len = compact_buf.len();
                     compact_buf.push(b'[');
@@ -21840,7 +21810,7 @@ fn real_main() {
                 })
             } else if let Some(ref first_type) = first_each_select_type {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_first_each_select_type_raw(raw, first_type, &mut compact_buf);
                     if let RawApplyOutcome::Bail = outcome {
@@ -21858,7 +21828,7 @@ fn real_main() {
                 use jq_jit::ir::BinOp;
                 let content_bytes = content.as_bytes();
                 let op = *cmp_op2;
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let mut count: u64 = 0;
                     let ok = json_each_value_cb(raw, 0, |vs, ve| {
@@ -21892,7 +21862,7 @@ fn real_main() {
             } else if let Some(ref ftl_field) = field_tostring_length {
                 // .field | tostring | length — file path
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, ftl_field) {
                         let val = &raw[vs..ve];
@@ -21951,7 +21921,7 @@ fn real_main() {
             } else if let Some(ref flt_field) = field_length_tostring {
                 // .field | length | tostring — file path
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if let Some((vs, ve)) = json_object_get_field_raw(raw, 0, flt_field) {
                         let val = &raw[vs..ve];
@@ -22021,7 +21991,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let fields: Vec<&str> = vec![sf1.as_str(), sf2.as_str()];
                 let mut ranges_buf = vec![(0usize, 0usize); 2];
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if json_object_get_fields_raw_buf(raw, 0, &fields, &mut ranges_buf) {
                         if let (Some(a), Some(b)) = (
@@ -22051,7 +22021,7 @@ fn real_main() {
             } else if is_each {
                 let content_bytes = content.as_bytes();
                 if use_pretty_buf {
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         // Canonicalise non-canonical numbers via the generic path (#729).
                         if raw_contains_non_canonical_number(raw) || !json_each_value_cb(raw, 0, |vs, ve| {
@@ -22068,7 +22038,7 @@ fn real_main() {
                         Ok(())
                     })
                 } else {
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         if !json_each_value_raw(raw, 0, &mut compact_buf) {
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -22083,7 +22053,7 @@ fn real_main() {
                 }
             } else if let Some(ref type_name) = each_type_filter {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_each_type_filter_raw(raw, type_name, &mut compact_buf);
                     if let RawApplyOutcome::Bail = outcome {
@@ -22100,7 +22070,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let mut pairs_buf: Vec<(usize, usize, usize, usize)> = Vec::new();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -22128,7 +22098,7 @@ fn real_main() {
             } else if is_to_entries {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         tmp.clear();
@@ -22153,7 +22123,7 @@ fn real_main() {
                 })
             } else if let Some(ref te_interp_parts) = to_entries_each_interp {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_to_entries_each_interp_raw(raw, te_interp_parts, &mut compact_buf);
                     if let RawApplyOutcome::Bail = outcome {
@@ -22168,7 +22138,7 @@ fn real_main() {
                 })
             } else if let Some(ref rte_pairs) = remap_to_entries {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_remap_to_entries_raw(raw, rte_pairs, &mut compact_buf);
                     if let RawApplyOutcome::Bail = outcome {
@@ -22193,7 +22163,7 @@ fn real_main() {
                     BinOp::Ne => b'!',
                     _ => b'>',
                 };
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_with_entries_select_raw(raw, cmp_byte, we_threshold, &mut compact_buf);
                     if let RawApplyOutcome::Bail = outcome {
@@ -22210,7 +22180,7 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 let key_refs: Vec<&str> = wed_keys.iter().map(|s| s.as_str()).collect();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let (target_buf, is_pretty) = if use_pretty_buf {
                         tmp.clear();
@@ -22237,7 +22207,7 @@ fn real_main() {
             } else if let Some(ref type_name) = with_entries_type {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let (target_buf, is_pretty) = if use_pretty_buf {
                         tmp.clear();
@@ -22264,7 +22234,7 @@ fn real_main() {
             } else if let Some((ref test_op, ref test_arg)) = with_entries_key_str {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::new();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let (target_buf, is_pretty) = if use_pretty_buf {
                         tmp.clear();
@@ -22291,7 +22261,7 @@ fn real_main() {
             } else if is_with_entries_tostring {
                 let content_bytes = content.as_bytes();
                 let mut tmp = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let (target_buf, is_pretty) = if use_pretty_buf {
                         tmp.clear();
@@ -22315,7 +22285,7 @@ fn real_main() {
                 use jq_jit::ir::BinOp;
                 let op_byte = match wop { BinOp::Add => b'+', BinOp::Sub => b'-', BinOp::Mul => b'*', BinOp::Div => b'/', _ => b'+' };
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let save_len = compact_buf.len();
                     if walk_json_transform_nums(&mut compact_buf, raw, op_byte, wn) {
@@ -22334,7 +22304,7 @@ fn real_main() {
             } else if is_tojson_fromjson {
                 // tojson | fromjson: identity for valid JSON file input
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if use_pretty_buf {
                         push_json_pretty_raw(&mut compact_buf, raw, 2, false);
@@ -22352,7 +22322,7 @@ fn real_main() {
                 })
             } else if is_tojson {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if raw_contains_unicode_escape(raw) {
                         // Defer `\u`-containing documents to the real parser so
@@ -22382,7 +22352,7 @@ fn real_main() {
                     inner_key_prefixes.push(prefix);
                 }
                 let mut inner_buf: Vec<u8> = Vec::with_capacity(256);
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     let outcome = apply_remap_tojson_raw(
                         raw, rt_pairs, &inner_key_prefixes, &mut inner_buf,
@@ -22401,7 +22371,7 @@ fn real_main() {
                 })
             } else if let Some(ref tf_bytes) = type_filter {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     if !raw.is_empty() && tf_bytes.contains(&raw[0]) {
                         if raw_contains_non_canonical_number(raw) {
@@ -22435,35 +22405,10 @@ fn real_main() {
                 // Skipped under --seq so the per-output RS prefix gets applied through
                 // the regular process_input route.
                 let content_bytes = content.as_bytes();
-                // Whole-file passthrough for compact NDJSON — sample multiple lines
+                // Whole-file passthrough for compact NDJSON
                 let mut bom_skip2 = 0usize;
                 if content_bytes.len() >= 3 && content_bytes[0] == 0xEF && content_bytes[1] == 0xBB && content_bytes[2] == 0xBF { bom_skip2 = 3; }
                 let cbody = &content_bytes[bom_skip2..];
-                let whole_compact2 = if cbody.len() > 1
-                    && matches!(cbody[0], b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
-                    && cbody[cbody.len() - 1] == b'\n'
-                {
-                    let mut all_compact = true;
-                    let mut checked = 0;
-                    for &check_pos in &[0, cbody.len() / 4, cbody.len() / 2, cbody.len() * 3 / 4] {
-                        let p = if check_pos == 0 { 0 } else {
-                            match memchr::memchr(b'\n', &cbody[check_pos..]) {
-                                Some(off) => check_pos + off + 1,
-                                None => cbody.len(),
-                            }
-                        };
-                        if p >= cbody.len() { continue; }
-                        if let Some(nl) = memchr::memchr(b'\n', &cbody[p..]) {
-                            let line = &cbody[p..p + nl];
-                            if !line.is_empty() && !is_json_compact(line) {
-                                all_compact = false;
-                                break;
-                            }
-                            checked += 1;
-                        }
-                    }
-                    all_compact && checked > 0
-                } else { false };
                 // Surrogate handling (#615) requires the slow parser, but
                 // only matters when the body contains `\u` escapes — gated
                 // on a single SIMD `memchr(b'\\')` over the whole body so
@@ -22471,7 +22416,7 @@ fn real_main() {
                 // the surrogate scan entirely. The per-record loop reuses
                 // this flag instead of repeating memchr per record.
                 let body_has_escapes = memchr::memchr(b'\\', cbody).is_some();
-                let bulk_safe = whole_compact2
+                let bulk_safe = compact_lines
                     && (!body_has_escapes
                         || (!raw_contains_surrogate_escape(cbody)
                             && !raw_contains_noncanon_escape(cbody)));
@@ -22479,7 +22424,7 @@ fn real_main() {
                     let _ = out.write_all(cbody);
                     Ok(())
                 } else {
-                    json_stream_raw(content, |start, end| {
+                    json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
                         if body_has_escapes && raw_contains_surrogate_escape(raw) {
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
@@ -22504,7 +22449,7 @@ fn real_main() {
                 }
             } else if filter.is_identity() && use_pretty_buf && !color_output && !exit_status && !seq {
                 let content_bytes = content.as_bytes();
-                json_stream_raw(content, |start, end| {
+                json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
                     push_json_pretty_raw(&mut compact_buf, raw, indent_n, tab);
                     compact_buf.push(b'\n');
@@ -22536,6 +22481,7 @@ fn real_main() {
                     Ok(())
                 })
             };
+            let parse_result = parse_result.and_then(|()| input_error.map_or(Ok(()), |e| Err(anyhow::Error::msg(e))));
             if let Err(e) = parse_result {
                 // Flush the results already produced for valid leading documents
                 // before reporting the later parse error, and exit 5 like jq
