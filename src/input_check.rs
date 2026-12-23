@@ -14,9 +14,10 @@ use crate::value::{normalize_jq_repr, push_raw_canon_escapes, MAX_JSON_DEPTH};
 
 /// JSON input that is safe to hand to the raw-byte fast paths.
 pub struct Checked<'a> {
-    /// The well-formed documents that precede any error: valid UTF-8, with
-    /// string escapes (#1161) and finite numbers (#1162) already in the form
-    /// jq prints.
+    /// The well-formed documents that precede any error: valid UTF-8, each
+    /// one already spelled the way `-c` prints it. Escapes (#1161) and finite
+    /// numbers (#1162) are canonical, and no document contains whitespace
+    /// outside its strings.
     pub text: Cow<'a, str>,
     pub framing: Framing,
     /// No whitespace in `text` except one newline after each document, so the
@@ -48,8 +49,10 @@ pub fn prepare(input: &[u8]) -> Checked<'_> {
                 noncanon_number: true,
                 special_float: true,
                 non_ascii: true,
-                framing: Framing::Free,
+                interior_ws: true,
+                shares_line: true,
                 compact_lines: false,
+                chunked: false,
             };
             (scan, &input[..bad.doc_start], Some(error))
         }
@@ -60,50 +63,122 @@ pub fn prepare(input: &[u8]) -> Checked<'_> {
         // SAFETY: the scan saw only ASCII.
         Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(valid) })
     };
-    let text = if scan.noncanon_escape || scan.noncanon_number { Cow::Owned(canonicalize(&text)) } else { text };
+    let text = if scan.noncanon_escape || scan.noncanon_number || scan.interior_ws {
+        let parts = match &text {
+            // Every chunk held whole documents, so each can be rewritten alone.
+            Cow::Borrowed(whole) if scan.chunked => {
+                let chunks = split_at_newlines(whole.as_bytes(), threads_for(whole.len()));
+                in_parallel(&chunks, |chunk| {
+                    // SAFETY: cut after a newline, so on character boundaries.
+                    canonicalize(unsafe { std::str::from_utf8_unchecked(chunk) }, scan.noncanon_escape)
+                })
+            }
+            _ => None,
+        };
+        let bytes = parts.map_or_else(|| canonicalize(&text, scan.noncanon_escape), |parts| parts.concat());
+        // SAFETY: tokens are copied from `text` or re-encoded as UTF-8.
+        Cow::Owned(unsafe { String::from_utf8_unchecked(bytes) })
+    } else {
+        text
+    };
     Checked {
         text,
-        framing: scan.framing,
+        framing: if scan.shares_line { Framing::Free } else { Framing::Lines },
         compact_lines: scan.compact_lines,
         special_float: scan.special_float,
         error,
     }
 }
 
-/// Rewrite the strings and numbers of well-formed input the way jq prints
-/// them, leaving everything between tokens alone.
-fn canonicalize(text: &str) -> String {
+/// Rewrite well-formed input the way `-c` prints it: canonical strings and
+/// numbers, and no whitespace inside documents.
+///
+/// Whitespace between documents is kept, and newlines from inside a document
+/// move in front of it, so the number of newlines up to the end of each
+/// document (what `input_line_number` reports) does not change.
+fn canonicalize(text: &str, noncanon_escape: bool) -> Vec<u8> {
     let b = text.as_bytes();
     let mut out = Vec::with_capacity(b.len());
+    // `b[run..i]` needs no change and is copied when something does.
+    let mut run = 0;
     let mut i = 0;
+    let mut depth = 0usize;
+    // Where the current outermost container starts in `out`, and how many
+    // newlines were dropped from inside it.
+    let mut doc_start = 0;
+    let mut newlines = 0;
     while i < b.len() {
         let start = i;
         match b[i] {
             b'"' => {
-                i += 1;
-                while b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
+                i = string_end(b, i + 1);
+                if noncanon_escape {
+                    out.extend_from_slice(&b[run..start]);
+                    push_raw_canon_escapes(&mut out, &b[start..i]);
+                    run = i;
                 }
-                i += 1;
-                push_raw_canon_escapes(&mut out, &b[start..i]);
             }
             b'0'..=b'9' | b'+' | b'-' | b'.' => {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'+' | b'-' | b'.')) {
                     i += 1;
                 }
-                // Tokens are ASCII, so these are character boundaries.
-                out.extend_from_slice(canonical_number(&text[start..i]).as_bytes());
-            }
-            _ => {
-                while i < b.len() && !matches!(b[i], b'"' | b'0'..=b'9' | b'+' | b'-' | b'.') {
-                    i += 1;
+                if !is_canonical_number(&b[start..i]) {
+                    out.extend_from_slice(&b[run..start]);
+                    // Tokens are ASCII, so these are character boundaries.
+                    out.extend_from_slice(canonical_number(&text[start..i]).as_bytes());
+                    run = i;
                 }
-                out.extend_from_slice(&b[start..i]);
             }
+            b' ' | b'\n' | b'\t' | b'\r' => {
+                i = skip_ws(b, i);
+                if depth > 0 {
+                    out.extend_from_slice(&b[run..start]);
+                    newlines += b[start..i].iter().filter(|&&c| c == b'\n').count();
+                    run = i;
+                }
+            }
+            b'{' | b'[' => {
+                if depth == 0 {
+                    doc_start = out.len() + (start - run);
+                    newlines = 0;
+                }
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 && newlines > 0 {
+                    out.extend_from_slice(&b[run..i]);
+                    out.splice(doc_start..doc_start, std::iter::repeat_n(b'\n', newlines));
+                    run = i;
+                }
+            }
+            _ => i += 1,
         }
     }
-    // SAFETY: tokens are copied from `text` or re-encoded as UTF-8.
-    unsafe { String::from_utf8_unchecked(out) }
+    out.extend_from_slice(&b[run..]);
+    out
+}
+
+/// End of a well-formed string whose body starts at `i`.
+#[inline(always)]
+fn string_end(b: &[u8], mut i: usize) -> usize {
+    loop {
+        while let Some(chunk) = b.get(i..i + 8) {
+            let mask = special_mask(u64::from_le_bytes(chunk.try_into().unwrap()));
+            if mask != 0 {
+                i += (mask.trailing_zeros() / 8) as usize;
+                break;
+            }
+            i += 8;
+        }
+        match b[i] {
+            b'"' => return i + 1,
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
 }
 
 /// The spelling jq prints for a number lexeme it has read. Special floats
@@ -149,7 +224,7 @@ pub enum Framing {
     /// Every document occupies exactly one line of its own (NDJSON), so record
     /// boundaries can be found by searching for newlines.
     Lines,
-    /// Some document shares a line with another, or spans several.
+    /// Some document shares a line with another.
     Free,
 }
 
@@ -164,8 +239,13 @@ struct Scan {
     special_float: bool,
     /// Some byte is outside ASCII, so UTF-8 validity is still unchecked.
     non_ascii: bool,
-    framing: Framing,
+    /// Some document has whitespace between its tokens.
+    interior_ws: bool,
+    /// Some document starts on the line another one ends on.
+    shares_line: bool,
     compact_lines: bool,
+    /// Each of [`split_at_newlines`]'s chunks is well-formed by itself.
+    chunked: bool,
 }
 
 /// The first malformed document of an input.
@@ -215,7 +295,8 @@ struct Scanner<'a> {
     noncanon_escape: bool,
     noncanon_number: bool,
     special_float: bool,
-    framing: Framing,
+    interior_ws: bool,
+    shares_line: bool,
     compact_lines: bool,
 }
 
@@ -227,10 +308,7 @@ impl Scanner<'_> {
             return i;
         }
         let end = skip_ws(self.b, i);
-        self.compact_lines &= end == i;
-        if self.b[i.min(end)..end].contains(&b'\n') {
-            self.framing = Framing::Free;
-        }
+        self.interior_ws |= end > i;
         end
     }
 
@@ -401,60 +479,88 @@ fn is_canonical_number(tok: &[u8]) -> bool {
 const PARALLEL_MIN_BYTES: usize = 4 << 20;
 const MAX_THREADS: usize = 8;
 
-/// Check a stream of JSON documents, splitting large inputs across threads.
-///
-/// Chunks are cut after a newline. If every chunk is a well-formed document
-/// stream by itself then so is their concatenation, whatever the framing. If
-/// one is not, the input is either malformed or has a document spanning a cut
-/// (pretty-printed JSON), and the sequential scan decides.
-fn check(b: &[u8]) -> Result<Scan, Malformed> {
-    if b.len() < PARALLEL_MIN_BYTES {
-        return check_with(b, 1);
+fn threads_for(len: usize) -> usize {
+    if len < PARALLEL_MIN_BYTES {
+        return 1;
     }
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
-    check_with(b, threads)
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS)
 }
 
-fn check_with(b: &[u8], threads: usize) -> Result<Scan, Malformed> {
-    // Only the input as a whole may start with a byte order mark.
-    let bom = if b.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
-    if threads < 2 {
-        return scan(b, bom);
-    }
+/// Cut `b` into up to `threads` chunks, each ending after a newline.
+fn split_at_newlines(b: &[u8], threads: usize) -> Vec<&[u8]> {
     let mut chunks = Vec::with_capacity(threads);
-    let mut rest = &b[bom..];
+    let mut rest = b;
     for left in (2..=threads).rev() {
-        let Some(nl) = memchr::memchr(b'\n', &rest[rest.len() / left..]) else { break };
-        let (chunk, tail) = rest.split_at(rest.len() / left + nl + 1);
+        let at = rest.len() / left;
+        let Some(nl) = memchr::memchr(b'\n', &rest[at..]) else { break };
+        let (chunk, tail) = rest.split_at(at + nl + 1);
         chunks.push(chunk);
         rest = tail;
     }
-    let merged = std::thread::scope(|scope| {
-        let workers: Vec<_> = chunks
+    chunks.push(rest);
+    chunks
+}
+
+/// Run `f` on every chunk, one thread each, keeping the order. `None` when a
+/// thread could not run.
+fn in_parallel<T: Send>(chunks: &[&[u8]], f: impl Fn(&[u8]) -> T + Sync) -> Option<Vec<T>> {
+    let (&last, others) = chunks.split_last()?;
+    let f = &f;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = others
             .iter()
-            .map(|&chunk| std::thread::Builder::new().spawn_scoped(scope, move || scan(chunk, 0).ok()))
+            .map(|&chunk| std::thread::Builder::new().spawn_scoped(scope, move || f(chunk)))
             .collect();
-        let mut acc = scan(rest, 0).ok();
+        let tail = f(last);
+        let mut results = Vec::with_capacity(chunks.len());
         for worker in workers {
-            // A thread that could not start counts as an undecided chunk.
-            let part = worker.ok().and_then(|w| w.join().ok()).flatten();
-            acc = acc.zip(part).map(|(x, y)| Scan {
-                noncanon_escape: x.noncanon_escape | y.noncanon_escape,
-                noncanon_number: x.noncanon_number | y.noncanon_number,
-                special_float: x.special_float | y.special_float,
-                non_ascii: x.non_ascii | y.non_ascii,
-                framing: if x.framing == Framing::Lines { y.framing } else { Framing::Free },
-                compact_lines: x.compact_lines & y.compact_lines,
-            });
+            results.push(worker.ok()?.join().ok()?);
         }
-        acc
-    });
-    merged.map_or_else(|| scan(b, bom), Ok)
+        results.push(tail);
+        Some(results)
+    })
+}
+
+/// Check a stream of JSON documents, splitting large inputs across threads.
+///
+/// If every chunk is a well-formed document stream by itself then so is their
+/// concatenation, whatever the framing. If one is not, the input is either
+/// malformed or has a document spanning a cut (pretty-printed JSON), and the
+/// sequential scan decides.
+fn check(b: &[u8]) -> Result<Scan, Malformed> {
+    check_with(b, threads_for(b.len()))
+}
+
+fn check_with(b: &[u8], threads: usize) -> Result<Scan, Malformed> {
+    // Only the input as a whole may start with a byte order mark; such input
+    // is not worth a parallel path of its own.
+    let bom = if b.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    if threads < 2 || bom > 0 {
+        return scan(b, bom);
+    }
+    let parts = in_parallel(&split_at_newlines(b, threads), |chunk| scan(chunk, 0).ok());
+    let merged = parts.and_then(|parts| parts.into_iter().reduce(|x, y| x.zip(y).map(|(x, y)| x.merge(y))).flatten());
+    merged.map_or_else(|| scan(b, bom), |scan| Ok(Scan { chunked: true, ..scan }))
+}
+
+impl Scan {
+    fn merge(self, y: Scan) -> Scan {
+        Scan {
+            noncanon_escape: self.noncanon_escape | y.noncanon_escape,
+            noncanon_number: self.noncanon_number | y.noncanon_number,
+            special_float: self.special_float | y.special_float,
+            non_ascii: self.non_ascii | y.non_ascii,
+            interior_ws: self.interior_ws | y.interior_ws,
+            shares_line: self.shares_line | y.shares_line,
+            compact_lines: self.compact_lines & y.compact_lines,
+            chunked: false,
+        }
+    }
 }
 
 /// Check a stream of JSON documents, starting at `i`, on the calling thread.
 fn scan(b: &[u8], mut i: usize) -> Result<Scan, Malformed> {
-    let mut s = Scanner { b, seen: 0, noncanon_escape: false, noncanon_number: false, special_float: false, framing: Framing::Lines, compact_lines: true };
+    let mut s = Scanner { b, seen: 0, noncanon_escape: false, noncanon_number: false, special_float: false, interior_ws: false, shares_line: false, compact_lines: true };
     // Closing byte of each open container.
     let mut stack: Vec<u8> = Vec::new();
     let mut first = true;
@@ -467,12 +573,14 @@ fn scan(b: &[u8], mut i: usize) -> Result<Scan, Malformed> {
                 noncanon_number: s.noncanon_number,
                 special_float: s.special_float,
                 non_ascii: s.seen & HI != 0,
-                framing: s.framing,
-                compact_lines: s.compact_lines,
+                interior_ws: s.interior_ws,
+                shares_line: s.shares_line,
+                compact_lines: s.compact_lines && !s.interior_ws,
+                chunked: false,
             });
         }
         if !first && !b[i..doc_start].contains(&b'\n') {
-            s.framing = Framing::Free;
+            s.shares_line = true;
         }
         first = false;
         i = document(&mut s, doc_start, &mut stack).map_err(|(at, message)| Malformed { doc_start, at, message })?;
@@ -620,8 +728,9 @@ mod tests {
             (" { \"a\" : 1 } \r\n\n[2]", Framing::Lines),
             ("1 2\n", Framing::Free),
             ("{}{}\n", Framing::Free),
-            ("1\n{\n\"a\":1}\n", Framing::Free),
-            ("[1,\n2]", Framing::Free),
+            // Documents spanning lines are joined onto one.
+            ("1\n{\n\"a\":1}\n", Framing::Lines),
+            ("[1,\n2] 3", Framing::Free),
         ] {
             assert_eq!(prepare(input.as_bytes()).framing, expected, "{input:?}");
         }
@@ -643,11 +752,33 @@ mod tests {
             ("-0", "-0"),
             ("-nan", "nan"),
             ("-Infinity", "-Infinity"),
-            ("[01,{\"01\":.5}, 1.]", "[1,{\"01\":0.5}, 1]"),
+            ("[01,{\"01\":.5}, 1.]", "[1,{\"01\":0.5},1]"),
         ] {
             assert_eq!(prepare(input.as_bytes()).text, expected, "{input:?}");
         }
         assert!(matches!(prepare(b"[1,-2.50,\"01\",true]").text, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn whitespace_inside_documents_is_dropped() {
+        for (input, expected) in [
+            ("{ \"a b\" : [ 1 , { } ] }\n", "{\"a b\":[1,{}]}\n"),
+            (" 1 \t2\n", " 1 \t2\n"),
+            // Newlines up to the end of each document stay the same.
+            ("1\n{\n\"a\":\n1}\n[\r\n2]", "1\n\n\n{\"a\":1}\n\n[2]"),
+        ] {
+            assert_eq!(prepare(input.as_bytes()).text, expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn parallel_rewrite_matches_sequential() {
+        let doc = "{ \"a\" : [ 01 , \"\\u3042\" ] }\n{\n\"b\" : 1.5e3 } 2\n";
+        let input = doc.repeat(2 * PARALLEL_MIN_BYTES / doc.len());
+        let expected = canonicalize(&input, true);
+        assert_eq!(prepare(input.as_bytes()).text.as_bytes(), expected);
+        let chunks = split_at_newlines(input.as_bytes(), 5);
+        assert_eq!((chunks.len(), chunks.concat() == input.as_bytes()), (5, true));
     }
 
     #[test]
@@ -687,8 +818,8 @@ mod tests {
                 match (sequential, chunked) {
                     (Ok(s), Ok(c)) => {
                         assert_eq!(
-                            (s.noncanon_escape, s.framing, s.compact_lines),
-                            (c.noncanon_escape, c.framing, c.compact_lines),
+                            (s.noncanon_escape, s.interior_ws, s.shares_line, s.compact_lines),
+                            (c.noncanon_escape, c.interior_ws, c.shares_line, c.compact_lines),
                             "{input:?}"
                         )
                     }
