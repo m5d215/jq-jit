@@ -19,6 +19,47 @@ null
 {"a":true,"b":true} | all
 null
 
+# ---------- Issue #1163: format strings as object and pattern keys ----------
+
+{@base64 "x": 1, b: 2}
+null
+
+{@base64 "\(1)": 1}
+null
+
+{@json "x\(1)": 1}
+null
+
+{@base64 "a\(.x)": .x}
+{"x":5}
+
+{@base64 "x"}, {@text "\("x")"}, {@base64 "\(1)"}
+{"x":5}
+
+{@text "\(1, 2)": 1}
+null
+
+{@foo "x": 1}
+null
+
+{@base64}
+{"x":5}
+
+{@base64: 1}
+{"x":5}
+
+. as {@base64 "x": $a} | $a
+{"x":5}
+
+. as {@base64 "\("x")": $a} | $a
+{"eA==":6}
+
+. as {"x\(1)": $a} | $a
+{"x1":7}
+
+@html "<b>\(.)</b>", @base64 "x", (. | @json)
+"<&>"
+
 # ---------- Issue #117: input_line_number ----------
 
 input_line_number
