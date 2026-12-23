@@ -93,7 +93,7 @@ pub fn set_input_line_number(n: u64) {
 
 /// Read the current line number reported by `input_line_number`.
 pub fn get_input_line_number() -> u64 {
-    INPUT_LINE_STATE.with(|c| c.get())
+    crate::record::line().unwrap_or_else(|| INPUT_LINE_STATE.with(|c| c.get()))
 }
 
 /// Set the filename reported by `input_filename` for the current input source
