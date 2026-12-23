@@ -58,14 +58,8 @@ pub type EnvRef = Rc<RefCell<Env>>;
 // Pre-populated by CLI before eval/JIT execution. Per-thread to keep
 // `cargo test` parallel runs honest — see `value::OBJMAP_POOL`.
 thread_local! {
-    static INPUTS_STATE: RefCell<(Vec<InputEntry>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+    static INPUT_STREAM: RefCell<Option<crate::inputs::InputStream>> = const { RefCell::new(None) };
 }
-
-/// A queued document for `input`/`inputs`: the value, the `input_line_number`
-/// jq reports after consuming it (#855), and the source filename for
-/// `input_filename` (#926; `None` => stdin-less null, but the CLI always
-/// supplies "<stdin>" or a file path so this is `Some` in practice).
-pub type InputEntry = (Value, u64, Option<std::rc::Rc<str>>);
 
 // Per-thread 1-indexed line number for `input_line_number`. The CLI updates
 // it before executing the filter on each input; jq defines it as the count
@@ -111,45 +105,17 @@ pub fn get_input_filename() -> Value {
     })
 }
 
-/// Set the inputs queue for `input`/`inputs` builtins. Each entry pairs the
-/// document value with the `input_line_number` jq reports after consuming it
-/// (#855): reading a document via `input`/`inputs` advances the counter, just
-/// like the main per-document loop.
-pub fn set_inputs_queue(values: Vec<InputEntry>) {
-    INPUTS_STATE.with_borrow_mut(|state| {
-        state.0 = values;
-        state.1 = 0;
-    });
+/// Set or clear the stream that `input`/`inputs` read from. The main loop reads
+/// its own documents from the same stream, so both share one cursor (#196).
+pub fn set_input_stream(stream: Option<crate::inputs::InputStream>) {
+    INPUT_STREAM.set(stream);
 }
 
-/// Clear the inputs queue.
-pub fn clear_inputs_queue() {
-    INPUTS_STATE.with_borrow_mut(|state| {
-        state.0.clear();
-        state.1 = 0;
-    });
-}
-
-/// Read the next input value, advancing `input_line_number` to the line on
-/// which that document ended (#855). Returns None if exhausted.
-pub fn read_next_input() -> Option<Value> {
-    let next = INPUTS_STATE.with_borrow_mut(|state| {
-        if state.1 < state.0.len() {
-            let idx = state.1;
-            state.1 += 1;
-            Some(state.0[idx].clone())
-        } else {
-            None
-        }
-    });
-    match next {
-        Some((v, line, filename)) => {
-            set_input_line_number(line);
-            set_input_filename(filename);
-            Some(v)
-        }
-        None => None,
-    }
+/// Read the next document, advancing `input_line_number` and `input_filename`
+/// (#855, #926). `None` when the stream is exhausted, an error message when it
+/// ends in malformed JSON.
+pub fn read_next_input() -> Option<Result<Value, String>> {
+    INPUT_STREAM.with_borrow_mut(|stream| stream.as_mut()?.next_document())
 }
 
 use crate::signal::{BreakError, ErrorValue, take_error_payload};
@@ -3976,16 +3942,16 @@ pub fn eval(
 
         Expr::ReadInput => {
             // `input` — read one value
-            if let Some(v) = read_next_input() {
-                cb(v)
-            } else {
-                bail!("break")
+            match read_next_input() {
+                Some(Ok(v)) => cb(v),
+                Some(Err(e)) => bail!("{}", e),
+                None => bail!("break"),
             }
         }
         Expr::ReadInputs => {
             // `inputs` — yield all remaining values
             while let Some(v) = read_next_input() {
-                if !cb(v)? { return Ok(false); }
+                if !cb(v.map_err(anyhow::Error::msg)?)? { return Ok(false); }
             }
             Ok(true)
         }
