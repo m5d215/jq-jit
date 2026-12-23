@@ -459,7 +459,7 @@ impl Worker {
 /// stdout, folding the running `-e` state and the error flag.
 fn commit_batch(
     b: &BatchOut,
-    out: &mut io::BufWriter<io::StdoutLock>,
+    out: &mut Output,
     running: &mut u8,
     had_error: &mut bool,
 ) {
@@ -489,7 +489,7 @@ fn run_parallel_json_stream(
     lib_dirs: &[String],
     memo_max_entries: Option<usize>,
     fmt: ParFmt,
-    out: &mut io::BufWriter<io::StdoutLock>,
+    out: &mut Output,
     exit_state: &std::cell::Cell<u8>,
     had_error: &mut bool,
 ) -> anyhow::Result<()> {
@@ -644,6 +644,10 @@ fn run_parallel_json_stream(
 
 use jq_jit::value::{Value, json_to_value, json_stream, json_stream_reader, json_stream_offsets, json_stream_raw, json_stream_project, json_value_has_duplicate_keys, json_stream_has_duplicate_keys, json_object_get_num, json_object_get_two_nums, json_object_get_field_raw, json_object_get_fields_raw_buf, parse_json_num, json_value_length, json_object_keys_unsorted_to_buf,json_object_keys_join_to_buf, json_object_has_key, json_object_has_all_keys, json_object_has_any_key, json_object_del_field, json_object_del_fields, json_object_merge_literal, json_object_sort_keys, json_each_value_raw, json_each_value_cb, json_to_entries_raw, json_object_set_field_raw, json_object_update_field_num, json_object_update_field_num_chain,json_object_select_then_update_num, json_object_select_then_update_str_concat, json_object_select_compound_then_update_num, json_object_select_str_then_update_num, is_json_compact, push_json_compact_raw, push_tojson_raw, push_json_pretty_raw, push_json_pretty_raw_at, value_to_json_precise, value_to_json_pretty_ext, push_compact_line, push_compact_line_color, push_pretty_line, push_pretty_line_color, push_jq_number_bytes, write_value_compact_ext, write_value_compact_line, write_value_pretty_line_color, value_to_json_pretty_color, walk_json_transform_nums, pool_value, raw_contains_non_canonical_number, append_canonical_value, raw_contains_noncanon_escape, push_raw_canon_escapes};
 use jq_jit::input_check::{self, Framing};
+use jq_jit::layout::{Layout, LayoutWriter};
+
+/// Buffered stdout, laid out as requested on the command line.
+type Output<'a> = LayoutWriter<io::BufWriter<io::StdoutLock<'a>>>;
 use jq_jit::interpreter::Filter;
 use jq_jit::fast_path::{
     apply_arith_chain_cmp_raw, apply_field_access_raw, apply_field_alternative_raw,
@@ -3240,7 +3244,16 @@ fn real_main() {
     // projection_fields is set below after all pattern detections
 
     let stdout = io::stdout();
-    let mut out = io::BufWriter::with_capacity(65536, stdout.lock());
+    // Plain pretty output is produced as `-c` output and laid out by `out`, so
+    // no path below needs to know the indentation. The remaining modes mix in
+    // raw strings, colour or key sorting and are formatted value by value.
+    let layout = if compact || raw_output || join_output || sort_keys || color_output {
+        Layout::Verbatim
+    } else {
+        Layout::Pretty { indent: indent_n, tab }
+    };
+    let compact = compact || layout != Layout::Verbatim;
+    let mut out: Output = LayoutWriter::new(io::BufWriter::with_capacity(65536, stdout.lock()), layout);
 
     let mut any_output_false = false;
     // `-e` exit codes need three states (#215):
@@ -4180,7 +4193,7 @@ fn real_main() {
         filter.needed_input_fields()
     } else { None };
     let mut compact_buf: Vec<u8> = if use_compact_buf || use_pretty_buf || raw_csv_fields.is_some() { Vec::with_capacity(1 << 17) } else { Vec::new() };
-    let process_input = |input: &Value, raw_bytes: Option<&[u8]>, out: &mut io::BufWriter<io::StdoutLock>, cbuf: &mut Vec<u8>, any_false: &mut bool, had_error: &mut bool| {
+    let process_input = |input: &Value, raw_bytes: Option<&[u8]>, out: &mut Output, cbuf: &mut Vec<u8>, any_false: &mut bool, had_error: &mut bool| {
         let result = filter.execute_cb(input, &mut |result| {
             if exit_status {
                 if !result.is_true() {
