@@ -80,6 +80,26 @@ to_entries
 "x\(.b)"
 { "a" : 1 , "b" : { "k" : [ 1 , { } ] } }
 
+# ---------- Number spellings in strings, and special floats ----------
+
+[.[] | tonumber, fromjson | ., tojson]
+["-00.10","007.5e2",".50","1.e5","00.0","100000000000000000000."]
+
+.a | tonumber
+{"a":"-00.10"}
+
+type
+nan
+
+type
+null
+
+tojson
+{"a":Infinity,"b":[-Infinity,nan,"Infinity"]}
+
+.a | tojson, type
+{"a":-Infinity}
+
 # ---------- Issue #117: input_line_number ----------
 
 input_line_number

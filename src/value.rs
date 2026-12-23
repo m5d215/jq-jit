@@ -1883,17 +1883,17 @@ pub fn json_object_has_any_key(b: &[u8], pos: usize, fields: &[&str]) -> Option<
     }
 }
 
-/// Get the jq type name for a JSON value by its first byte, without parsing.
-/// Returns the type string literal (e.g., "object", "array", "string", "number", "boolean", "null").
-pub fn json_type_byte(first: u8) -> &'static [u8] {
-    match first {
+/// Get the jq type name for a well-formed JSON value by its first bytes,
+/// without parsing. Returns the quoted type name.
+pub fn json_type_name(value: &[u8]) -> &'static [u8] {
+    match value[0] {
         b'{' => b"\"object\"",
         b'[' => b"\"array\"",
         b'"' => b"\"string\"",
         b't' | b'f' => b"\"boolean\"",
-        b'n' => b"\"null\"",
-        b'-' | b'0'..=b'9' => b"\"number\"",
-        _ => b"\"null\"",
+        // Not `nan`.
+        b'n' if value.starts_with(b"null") => b"\"null\"",
+        _ => b"\"number\"",
     }
 }
 
@@ -4457,6 +4457,9 @@ pub fn push_tojson_raw(buf: &mut Vec<u8>, b: &[u8]) {
                 let tok = &b[start..i];
                 if tok.eq_ignore_ascii_case(b"nan") {
                     buf.extend_from_slice(b"null");
+                } else if matches!(tok[0], b'i' | b'I') {
+                    // `Infinity`; its sign, if any, is already in `buf`.
+                    push_jq_number_bytes(buf, f64::INFINITY);
                 } else {
                     buf.extend_from_slice(tok);
                 }
@@ -5763,7 +5766,7 @@ impl<'a> JqFromJsonParser<'a> {
                 Err(_) => return Err("Invalid numeric literal"),
             };
             match parse_jq_strtod(s) {
-                Some(n) => self.push_value(Value::number(n), false)?,
+                Some(n) => self.push_value(number_from_text(s, n), false)?,
                 None => return Err("Invalid numeric literal"),
             }
         }
@@ -6204,6 +6207,22 @@ pub fn format_jq_number(n: f64) -> String {
 #[inline]
 pub fn push_jq_number_str(buf: &mut String, n: f64) {
     write_jq_number(buf, n);
+}
+
+/// The number `n` read from `text`, keeping the literal when printing the
+/// double would spell it differently (#428). `text` may use any spelling jq
+/// reads, including `01`, `1.` and `.5` (#1162).
+pub fn number_from_text(text: &str, n: f64) -> Value {
+    let lexeme = crate::input_check::respell_number(text);
+    if !is_valid_json_number(&lexeme) {
+        return Value::number(n); // `nan`, `infinity`
+    }
+    let canonical = normalize_jq_repr(&lexeme);
+    if canonical.as_deref().unwrap_or(&lexeme) == format_jq_number(n) {
+        Value::number(n)
+    } else {
+        Value::number_with_repr(n, Rc::from(&*lexeme))
+    }
 }
 
 /// Repr-selection core shared by the literal-preserving number writers

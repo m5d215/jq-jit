@@ -80,7 +80,7 @@ use crate::value::{
     json_object_update_field_split_first, json_object_update_field_split_last,
     json_object_update_field_str_concat, json_object_update_field_str_map,
     json_object_update_field_test, json_object_update_field_tostring,
-    json_object_update_field_trim, json_type_byte, json_value_length,
+    json_object_update_field_trim, json_type_name, json_value_length,
     json_object_extract_keys_only, json_object_keys_to_buf_reuse, parse_json_num,
     push_jq_number_bytes, push_json_pretty_raw, skip_json_value,
 };
@@ -1257,7 +1257,7 @@ pub fn apply_is_type_raw(raw: &[u8], buf: &mut Vec<u8>) -> RawApplyOutcome {
     if raw.is_empty() {
         return RawApplyOutcome::Bail;
     }
-    buf.extend_from_slice(json_type_byte(raw[0]));
+    buf.extend_from_slice(json_type_name(raw));
     buf.push(b'\n');
     RawApplyOutcome::Emit
 }
