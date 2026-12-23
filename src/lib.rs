@@ -1,3 +1,4 @@
+pub mod input_check;
 pub mod value;
 pub mod interpreter;
 pub mod classify;
