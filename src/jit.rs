@@ -9539,19 +9539,11 @@ extern "C" fn jit_rt_call_builtin(dst: *mut Value, builtin: *const JitBuiltin,
             return 0;
         }
         if rt == Some(crate::runtime::RtBuiltin::Debug) {
-            // debug: print to stderr, return input
+            // debug: args are [input, message]. Print the message to stderr,
+            // return the input. #1160
             if args.len() >= 2 {
-                let input = &args[0];
-                let label = &args[1];
-                match label {
-                    Value::Str(s) if !s.is_empty() => {
-                        eprintln!("[\"DEBUG:\",{}]", crate::value::value_to_json_tojson(input));
-                    }
-                    _ => {
-                        eprintln!("[\"DEBUG:\",{}]", crate::value::value_to_json_tojson(input));
-                    }
-                }
-                std::ptr::write(dst, input.clone());
+                eprintln!("[\"DEBUG:\",{}]", crate::value::value_to_json_tojson(&args[1]));
+                std::ptr::write(dst, args[0].clone());
             } else if !args.is_empty() {
                 eprintln!("[\"DEBUG:\",{}]", crate::value::value_to_json_tojson(&args[0]));
                 std::ptr::write(dst, args[0].clone());
