@@ -3991,10 +3991,15 @@ pub fn eval(
         }
 
         Expr::Debug { expr: de } => {
-            eval(de, input.clone(), env, &mut |val| {
+            // jq: `def debug(msgs): (msgs | debug | empty), .;` — print every
+            // message, then pass the input through exactly once. #1160
+            if !eval(de, input.clone(), env, &mut |val| {
                 eprintln!("[\"DEBUG:\",{}]", crate::value::value_to_json_tojson(&val));
-                cb(input.clone())
-            })
+                Ok(true)
+            })? {
+                return Ok(false);
+            }
+            cb(input)
         }
 
         Expr::Stderr { expr: se } => {
@@ -6453,10 +6458,15 @@ fn eval_path(expr: &Expr, input: Value, env: &EnvRef, cb: &mut dyn FnMut(Value) 
         // insertion keep working. Mirror the value arms above but yield the
         // identity path instead of the value. #997
         Expr::Debug { expr: de } => {
-            eval(de, input.clone(), env, &mut |val| {
+            // jq: `def debug(msgs): (msgs | debug | empty), .;` — print every
+            // message, then yield the identity path exactly once. #1160
+            if !eval(de, input.clone(), env, &mut |val| {
                 eprintln!("[\"DEBUG:\",{}]", crate::value::value_to_json_tojson(&val));
-                cb(Value::Arr(Rc::new(vec![])))
-            })
+                Ok(true)
+            })? {
+                return Ok(false);
+            }
+            cb(Value::Arr(Rc::new(vec![])))
         }
         Expr::Stderr { expr: se } => {
             eval(se, input.clone(), env, &mut |val| {
