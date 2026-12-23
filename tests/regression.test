@@ -14339,3 +14339,8 @@ null
 [(nan | tostring), (infinite | tostring), (-infinite | tostring)]
 null
 ["null","1.7976931348623157e+308","-1.7976931348623157e+308"]
+
+# #1160: debug(msgs) yields its input exactly once, however many messages
+[[debug("a","b")], [debug(empty)], [path(debug("a","b"))]]
+{"a":7}
+[[{"a":7}],[{"a":7}],[[]]]
