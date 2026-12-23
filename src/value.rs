@@ -4326,6 +4326,31 @@ pub fn push_raw_canon_escapes(buf: &mut Vec<u8>, b: &[u8]) {
     }
 }
 
+/// Rewrite a whole JSON input so every string token already holds the bytes
+/// jq's output encoder would produce, or return `None` when it does so
+/// already (the common case — a single `memchr2` sweep). #1161
+///
+/// The raw-byte fast paths copy, compare and splice input bytes directly, so
+/// a non-canonical escape (`\/`, `\uXXXX`, raw DEL) leaked to stdout — or
+/// sorted by its escaped spelling — from any path that lacked its own gate.
+/// Normalising once at the input boundary covers all of them. Newlines and
+/// document boundaries are preserved: a decoded control character stays
+/// escaped, so `input_line_number` and NDJSON framing are unaffected.
+pub fn canonicalize_input_escapes(input: &str) -> Option<String> {
+    let b = input.as_bytes();
+    let first = memchr::memchr2(b'\\', 0x7F, b)?;
+    // `first` is the first backslash or DEL, so scanning from it stays
+    // aligned with escape pairs.
+    if !raw_contains_noncanon_escape(&b[first..]) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len());
+    push_raw_canon_escapes(&mut out, b);
+    // SAFETY: tokens are either copied verbatim from `input` or re-encoded by
+    // `push_string_content_canon`, which emits UTF-8.
+    Some(unsafe { String::from_utf8_unchecked(out) })
+}
+
 /// Append a JSON string token `key` (including its surrounding quotes),
 /// re-encoding non-canonical escapes (`\/`, `\uXXXX`; #780 / #1027).
 /// Fast-paths the common escape-free key with a single `extend_from_slice`.

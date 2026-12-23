@@ -4384,3 +4384,17 @@ null
 # #1149: computed values still take the f64 writer (repr dropped by arithmetic)
 [(1e500 + 0), (13911860366432393 - 10), (1e500 | tostring | length)]
 null
+
+# ---------- Issue #1161: input escapes are canonical before any raw path ----------
+
+.n = 2
+{"s":"\u3042","n":1,"o":{"k\u3042":"\u00e9\/"}}
+
+{(.s): .n}
+{"s":"\u3042","n":1}
+
+[.s, .t] | sort
+{"s":"\u3042","t":"b"}
+
+walk(if type == "number" then . + 1 else . end)
+{"s":"\u3042","n":1}
