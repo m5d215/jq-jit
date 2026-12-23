@@ -16,6 +16,40 @@ fn raw_contains_del_byte(bytes: &[u8]) -> bool {
     memchr::memchr(0x7F, bytes).is_some()
 }
 
+/// Append a filter expression that evaluates to `value`. This is its JSON,
+/// except for numbers that JSON or jq's literals cannot express.
+fn push_value_source(out: &mut String, value: &Value) {
+    match value {
+        Value::Num(n, _) if n.is_nan() => out.push_str("nan"),
+        Value::Num(n, repr) if n.is_infinite() && repr.is_none() => {
+            out.push_str(if *n > 0.0 { "infinite" } else { "(-infinite)" });
+        }
+        // `-0` in a filter negates 0, which gives 0.
+        Value::Num(n, _) if *n == 0.0 && n.is_sign_negative() => {
+            out.push_str("(\"");
+            out.push_str(&value_to_json_precise(value));
+            out.push_str("\" | tonumber)");
+        }
+        Value::Arr(items) => {
+            for (i, item) in items.iter().enumerate() {
+                out.push(if i == 0 { '[' } else { ',' });
+                push_value_source(out, item);
+            }
+            out.push_str(if items.is_empty() { "[]" } else { "]" });
+        }
+        Value::Obj(object) => {
+            for (i, (key, item)) in object.iter().enumerate() {
+                out.push(if i == 0 { '{' } else { ',' });
+                out.push_str(&value_to_json_precise(&Value::from_str(key)));
+                out.push(':');
+                push_value_source(out, item);
+            }
+            out.push_str(if object.is_empty() { "{}" } else { "}" });
+        }
+        _ => out.push_str(&value_to_json_precise(value)),
+    }
+}
+
 /// Run `on_line` on every complete line of one `-R` file, or with `slurp`
 /// collect the text in `pending`.
 fn read_raw_text(text: &str, slurp: bool, pending: &mut String, mut on_line: impl FnMut(&Value)) {
@@ -2812,7 +2846,15 @@ fn real_main() {
 
     // Expand args: split combined short flags like -ncr into ["-n", "-c", "-r"]
     let mut expanded_args: Vec<String> = Vec::new();
+    // Tokens still to come that are values of the last option, not options.
+    let mut values_left = 0;
+    let mut end_of_options = false;
     for arg in &args[1..] {
+        if values_left > 0 || end_of_options {
+            values_left = usize::saturating_sub(values_left, 1);
+            expanded_args.push(arg.clone());
+            continue;
+        }
         if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2
             && arg[1..].chars().all(|c| c.is_ascii_alphabetic()) {
             for ch in arg[1..].chars() {
@@ -2821,6 +2863,12 @@ fn real_main() {
         } else {
             expanded_args.push(arg.clone());
         }
+        end_of_options = arg == "--";
+        values_left = match arg.as_str() {
+            "--arg" | "--argjson" | "--slurpfile" | "--rawfile" => 2,
+            "--indent" | "--memo-max-entries" | "-L" | "--library-path" | "-f" | "--from-file" => 1,
+            _ => 0,
+        };
     }
 
     // `--args` / `--jsonargs` are *mode* flags, not terminal separators (#957):
@@ -3131,7 +3179,7 @@ fn real_main() {
         }
         for (name, val) in &argjson_vars {
             if !is_valid_var_name(name) { continue; }
-            prefix.push_str(&value_to_json_precise(val));
+            push_value_source(&mut prefix, val);
             prefix.push_str(" as $");
             prefix.push_str(name);
             prefix.push_str(" | ");
@@ -3141,7 +3189,7 @@ fn real_main() {
             let mut args_json = String::from("{\"positional\":[");
             for (j, v) in positional_args.iter().enumerate() {
                 if j > 0 { args_json.push(','); }
-                args_json.push_str(&value_to_json_precise(v));
+                push_value_source(&mut args_json, v);
             }
             args_json.push_str("],\"named\":{");
             let mut first = true;
@@ -3154,14 +3202,14 @@ fn real_main() {
                 first = false;
                 args_json.push_str(&value_to_json_precise(&Value::from_str(name)));
                 args_json.push(':');
-                args_json.push_str(&value_to_json_precise(val));
+                push_value_source(&mut args_json, val);
             }
             for (name, val) in &argjson_vars {
                 if !first { args_json.push(','); }
                 first = false;
                 args_json.push_str(&value_to_json_precise(&Value::from_str(name)));
                 args_json.push(':');
-                args_json.push_str(&value_to_json_precise(val));
+                push_value_source(&mut args_json, val);
             }
             args_json.push_str("}}");
             prefix.push_str(&args_json);
