@@ -1668,6 +1668,16 @@ try (.a | utf8bytelength) catch .
 null
 31.622776601683793
 
+# #1163: a format string is a valid object key; only interpolated segments are formatted
+[{@base64 "x": 1}, {@base64 "a\(.x)": 2}, {@base64 "x"}]
+{"x":5}
+[{"x":1},{"aNQ==":2},{"x":5}]
+
+# #1163: format-string and interpolated keys in destructuring patterns
+[(. as {@base64 "\("x")": $a} | $a), (. as {"x\(1)": $b} | $b)]
+{"eA==":6,"x1":7}
+[6,7]
+
 # Issue #157: gamma alias resolves to tgamma
 5 | gamma
 null

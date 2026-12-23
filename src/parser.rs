@@ -2130,6 +2130,27 @@ impl Parser {
                     Ok((Expr::Literal(Literal::Str(name.clone())), Pattern::Var(name)))
                 }
             }
+            // Interpolated and format-string keys: {"k\(x)": $v}, {@fmt "...": $v}. #1163
+            Token::Ident(ref name) if name == "__string_interp__" => {
+                self.advance();
+                let key_expr = self.parse_string_interpolation()?;
+                self.expect(&Token::Colon)?;
+                let pat = self.parse_pattern()?;
+                Ok((key_expr, pat))
+            }
+            Token::Format(ref name) => {
+                let kind = FormatKind::from_name(name);
+                self.advance();
+                let Some(key_expr) = self.parse_format_string(kind)? else {
+                    return Err(self.err(ParseErrorKind::Expected {
+                        what: "string after format in object pattern key",
+                        got: format!("{:?}", self.current()),
+                    }));
+                };
+                self.expect(&Token::Colon)?;
+                let pat = self.parse_pattern()?;
+                Ok((key_expr, pat))
+            }
             Token::Ident(key) | Token::Str(key) => {
                 self.advance();
                 self.expect(&Token::Colon)?;
@@ -3043,38 +3064,8 @@ impl Parser {
                 // names stay as FormatKind::Invalid and error when applied.
                 let kind = FormatKind::from_name(&name);
                 // May be followed by a string for @base64 "str" or interpolated string
-                if matches!(self.current(), Token::Str(_)) {
-                    let s = match self.advance() {
-                        Token::Str(s) => s,
-                        _ => unreachable!(),
-                    };
-                    // jq formats only the *interpolated segments* of a
-                    // `@fmt "..."` string (see the interpolation branch
-                    // below). A literal-only string never invokes the
-                    // format: `@base64 "x"` is `"x"` and `@invalid ""`
-                    // passes through without erroring (#1049).
-                    Ok(Expr::Literal(Literal::Str(s)))
-                } else if matches!(self.current(), Token::Ident(n) if n == "__string_interp__") {
-                    // Interpolated string after format: @html "<b>\(.)</b>"
-                    // Apply format to each interpolated expr, not literals
-                    self.advance();
-                    let interp = self.parse_string_interpolation()?;
-                    if let Expr::StringInterpolation { parts } = interp {
-                        let new_parts = parts.into_iter().map(|p| match p {
-                            StringPart::Literal(s) => StringPart::Literal(s),
-                            StringPart::Expr(e) => StringPart::Expr(Expr::Format {
-                                kind: kind.clone(),
-                                expr: Box::new(e),
-                            }),
-                        }).collect();
-                        Ok(Expr::StringInterpolation { parts: new_parts })
-                    } else {
-                        // Shouldn't happen but fallback
-                        Ok(Expr::Format {
-                            kind,
-                            expr: Box::new(interp),
-                        })
-                    }
+                if let Some(string) = self.parse_format_string(kind.clone())? {
+                    Ok(string)
                 } else {
                     Ok(Expr::Format {
                         kind,
@@ -3202,34 +3193,22 @@ impl Parser {
                 let val = self.parse_pipe_nocomma()?;
                 Ok((key_expr, val))
             }
+            // {@fmt "...": value} (#1163). jq has no bare `{@fmt: value}` form.
             Token::Format(ref name) => {
                 let kind = FormatKind::from_name(name);
                 self.advance();
-                let key_expr = Expr::Format {
-                    kind,
-                    expr: Box::new(Expr::Input),
+                let Some(key_expr) = self.parse_format_string(kind)? else {
+                    return Err(self.err(ParseErrorKind::Expected {
+                        what: "string after format in object key",
+                        got: format!("{:?}", self.current()),
+                    }));
                 };
-                if self.eat(&Token::Colon) {
-                    let val = self.parse_pipe_nocomma()?;
-                    Ok((key_expr, val))
-                } else {
-                    Ok((key_expr, Expr::Input))
-                }
+                self.finish_string_key_pair(key_expr)
             }
             Token::Ident(ref name) if name == "__string_interp__" => {
                 self.advance();
                 let key_expr = self.parse_string_interpolation()?;
-                if self.eat(&Token::Colon) {
-                    let val = self.parse_pipe_nocomma()?;
-                    Ok((key_expr, val))
-                } else {
-                    // Shorthand: {"foo\(x)"} = {("foo\(x)"): .["foo\(x)"]}
-                    let val_expr = Expr::Index {
-                        expr: Box::new(Expr::Input),
-                        key: Box::new(key_expr.clone()),
-                    };
-                    Ok((key_expr, val_expr))
-                }
+                self.finish_string_key_pair(key_expr)
             }
             // Keywords as object keys: {if:0, and:1, ...}
             ref tok if Self::keyword_as_string(tok).is_some() => {
@@ -3253,6 +3232,53 @@ impl Parser {
                 what: "object key",
                 got: format!("{:?}", self.current()),
             })),
+        }
+    }
+
+    /// Finish an object pair whose key is a (possibly interpolated) string:
+    /// `"k\(x)": value`, or the shorthand `{"k\(x)"}` = `{("k\(x)"): .["k\(x)"]}`.
+    fn finish_string_key_pair(&mut self, key_expr: Expr) -> Result<(Expr, Expr)> {
+        let val = if self.eat(&Token::Colon) {
+            self.parse_pipe_nocomma()?
+        } else {
+            Expr::Index {
+                expr: Box::new(Expr::Input),
+                key: Box::new(key_expr.clone()),
+            }
+        };
+        Ok((key_expr, val))
+    }
+
+    /// Parse the string of a `@fmt "..."` form, with the format token already
+    /// consumed. Returns `None`, consuming nothing, when no string follows.
+    ///
+    /// jq formats only the *interpolated segments*: `@html "<b>\(.)</b>"`
+    /// escapes `.` but not the tags. A literal-only string never invokes the
+    /// format, so `@base64 "x"` is `"x"` and `@invalid ""` passes through
+    /// without erroring (#1049).
+    fn parse_format_string(&mut self, kind: FormatKind) -> Result<Option<Expr>> {
+        match self.current().clone() {
+            Token::Str(s) => {
+                self.advance();
+                Ok(Some(Expr::Literal(Literal::Str(s))))
+            }
+            Token::Ident(ref n) if n == "__string_interp__" => {
+                self.advance();
+                let interp = self.parse_string_interpolation()?;
+                let Expr::StringInterpolation { parts } = interp else {
+                    // Shouldn't happen but fallback
+                    return Ok(Some(Expr::Format { kind, expr: Box::new(interp) }));
+                };
+                let parts = parts.into_iter().map(|p| match p {
+                    StringPart::Literal(s) => StringPart::Literal(s),
+                    StringPart::Expr(e) => StringPart::Expr(Expr::Format {
+                        kind: kind.clone(),
+                        expr: Box::new(e),
+                    }),
+                }).collect();
+                Ok(Some(Expr::StringInterpolation { parts }))
+            }
+            _ => Ok(None),
         }
     }
 
