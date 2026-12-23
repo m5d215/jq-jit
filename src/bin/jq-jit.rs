@@ -2,7 +2,7 @@
 //!
 //! Usage: jq-jit [OPTIONS] <FILTER> [FILE...]
 
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::process;
 
 #[global_allocator]
@@ -16,105 +16,18 @@ fn raw_contains_del_byte(bytes: &[u8]) -> bool {
     memchr::memchr(0x7F, bytes).is_some()
 }
 
-/// Parse a JSON document stream into `(value, input_line_number)` pairs for the
-/// `input`/`inputs` queue (#855). The reported line mirrors the main loop: the
-/// count of `\n` consumed up to the document's end, `+1` until the final
-/// newline is reached.
-fn json_inputs_with_lines(content: &str) -> Result<Vec<(Value, u64)>, String> {
-    let bytes = content.as_bytes();
-    let total_nl = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
-    let mut out: Vec<(Value, u64)> = Vec::new();
-    let mut cnt: u64 = 0;
-    let mut at: usize = 0;
-    json_stream_offsets(content, |v, _start, end| {
-        while at < end {
-            if bytes[at] == b'\n' { cnt += 1; }
-            at += 1;
-        }
-        let line = if cnt < total_nl { cnt + 1 } else { cnt };
-        out.push((v, line));
-        Ok(())
-    })
-    .map_err(|e| format!("{}", e))?;
-    Ok(out)
-}
-
-/// Tag `(value, line)` queue entries with their source filename, producing the
-/// `(value, line, filename)` entries `input`/`inputs` need so `input_filename`
-/// reports the right source as a filter pulls across the stream (#926).
-fn tag_filename(
-    entries: Vec<(jq_jit::value::Value, u64)>,
-    filename: &std::rc::Rc<str>,
-) -> Vec<jq_jit::eval::InputEntry> {
-    entries
-        .into_iter()
-        .map(|(v, line)| (v, line, Some(std::rc::Rc::clone(filename))))
-        .collect()
-}
-
-/// Raw (`-R`) input lines paired with their 1-based line numbers (#855).
-/// Split raw (`-R`) input into lines the way jq does: on `\n` ONLY, keeping any
-/// trailing `\r` as line content (so a CRLF file yields `"a\r"`). Rust's
-/// `str::lines()` / `BufRead::lines()` additionally strip a trailing `\r`, which
-/// diverges from jq. A trailing newline does not produce an empty final line,
-/// and empty input yields no lines at all. See #889.
-fn split_raw_lines(content: &str) -> impl Iterator<Item = &str> {
-    let body = content.strip_suffix('\n').unwrap_or(content);
-    // `"".split('\n')` would yield one empty line; empty input must yield none.
-    let n = if content.is_empty() { 0 } else { usize::MAX };
-    body.split('\n').take(n)
-}
-
-fn count_newlines(text: &str) -> u64 {
-    text.bytes().filter(|&b| b == b'\n').count() as u64
-}
-
-/// Feed one `-R` file to `on_line`, line by line, or with `slurp` collect it
-/// in `pending`. jq reads all files as one text, so a last line without a
-/// newline stays in `pending` and continues in the next file. Line numbers
-/// restart with each file.
+/// Run `on_line` on every complete line of one `-R` file, or with `slurp`
+/// collect the text in `pending`.
 fn read_raw_text(text: &str, slurp: bool, pending: &mut String, mut on_line: impl FnMut(&Value)) {
-    jq_jit::eval::set_input_line_number(0);
+    jq_jit::eval::set_input_line_number(count_newlines(text));
     if slurp {
         pending.push_str(text);
-        jq_jit::eval::set_input_line_number(count_newlines(text));
         return;
     }
-    for (i, piece) in text.split_inclusive('\n').enumerate() {
-        let Some(line) = piece.strip_suffix('\n') else {
-            pending.push_str(piece);
-            break;
-        };
-        pending.push_str(line);
-        jq_jit::eval::set_input_line_number(i as u64 + 1);
-        on_line(&Value::from_str(pending));
-        pending.clear();
-    }
-}
-
-fn raw_inputs_with_lines(content: &str) -> Vec<(Value, u64)> {
-    // jq reports `input_line_number` as the count of `\n` consumed when the
-    // value is emitted. A terminated line N gets N; an unterminated final line
-    // adds no newline, so it keeps the prior count. Cap at the total `\n` count
-    // so the last line of input without a trailing newline doesn't bump the
-    // counter (`a\nb\nc` -> 1,2,2; `a\nb\nc\n` -> 1,2,3). #925
-    let total_nl = content.bytes().filter(|&b| b == b'\n').count() as u64;
-    split_raw_lines(content)
-        .enumerate()
-        .map(|(i, l)| (Value::from_str(l), ((i as u64) + 1).min(total_nl)))
-        .collect()
-}
-
-/// Read all of stdin, replacing invalid UTF-8 with U+FFFD as jq does.
-/// `read_to_string` instead discards the entire input on one bad byte. #1159
-fn read_stdin_lossy() -> String {
-    let mut bytes = Vec::new();
-    if let Err(e) = io::stdin().lock().read_to_end(&mut bytes) {
-        eprintln!("jq: error reading input: {}", e);
-        process::exit(2);
-    }
-    String::from_utf8(bytes)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    raw_lines(text, pending, |line, number| {
+        jq_jit::eval::set_input_line_number(number);
+        on_line(&Value::from_str(line));
+    });
 }
 
 /// Returns true if `bytes` contains `\uD[8-F]X` — a JSON `\u` escape that
@@ -675,6 +588,7 @@ fn run_parallel_json_stream(
 
 use jq_jit::value::{Value, json_to_value, json_stream, json_stream_reader, json_stream_offsets, json_stream_raw, json_stream_project, json_value_has_duplicate_keys, json_stream_has_duplicate_keys, json_object_get_num, json_object_get_two_nums, json_object_get_field_raw, json_object_get_fields_raw_buf, parse_json_num, json_value_length, json_object_keys_unsorted_to_buf,json_object_keys_join_to_buf, json_object_has_key, json_object_has_all_keys, json_object_has_any_key, json_object_del_field, json_object_del_fields, json_object_merge_literal, json_object_sort_keys, json_each_value_raw, json_each_value_cb, json_to_entries_raw, json_object_set_field_raw, json_object_update_field_num, json_object_update_field_num_chain,json_object_select_then_update_num, json_object_select_then_update_str_concat, json_object_select_compound_then_update_num, json_object_select_str_then_update_num, is_json_compact, push_json_compact_raw, push_tojson_raw, push_json_pretty_raw, push_json_pretty_raw_at, value_to_json_precise, value_to_json_pretty_ext, push_compact_line, push_compact_line_color, push_pretty_line, push_pretty_line_color, push_jq_number_bytes, write_value_compact_ext, write_value_compact_line, write_value_pretty_line_color, value_to_json_pretty_color, walk_json_transform_nums, pool_value, raw_contains_non_canonical_number, append_canonical_value, raw_contains_noncanon_escape, push_raw_canon_escapes};
 use jq_jit::input_check::{self, Framing};
+use jq_jit::inputs::{self, count_newlines, raw_lines, read_stdin_lossy, InputMode, InputStream};
 use jq_jit::record::{self, LineTracker};
 use jq_jit::layout::{Layout, LayoutWriter};
 
@@ -4388,76 +4302,26 @@ fn real_main() {
         }
     };
 
+    let input_mode = InputMode { raw: raw_input, slurp, jsonc };
     if null_input {
-        // Pre-read inputs for `input`/`inputs` builtins
         if filter.uses_inputs() {
-            let mut inputs_values: Vec<jq_jit::eval::InputEntry> = Vec::new();
-            if files.is_empty() {
-                // Read from stdin
-                let stdin_name: std::rc::Rc<str> = std::rc::Rc::from("<stdin>");
-                let mut input_str = read_stdin_lossy();
-                if raw_input {
-                    inputs_values.extend(tag_filename(raw_inputs_with_lines(&input_str), &stdin_name));
-                } else {
-                    if jsonc {
-                        jq_jit::value::strip_json_comments(&mut input_str);
-                    }
-                    match json_inputs_with_lines(&input_str) {
-                        Ok(vs) => inputs_values.extend(tag_filename(vs, &stdin_name)),
-                        Err(e) => { eprintln!("jq: error (at <stdin>:0): {}", e); process::exit(2); }
-                    }
-                }
-            } else {
-                // Read from files — each document carries its own source path so
-                // `input_filename` reflects the file the value came from (#926).
-                for file in &files {
-                    let fname: std::rc::Rc<str> = std::rc::Rc::from(file.as_str());
-                    let mut content = match std::fs::read(file) {
-                        Ok(c) => String::from_utf8_lossy(&c).into_owned(),
-                        Err(e) => { eprintln!("jq: error: Could not open file {}: {}", file, e); process::exit(2); }
-                    };
-                    if raw_input {
-                        inputs_values.extend(tag_filename(raw_inputs_with_lines(&content), &fname));
-                    } else {
-                        if jsonc {
-                            jq_jit::value::strip_json_comments(&mut content);
-                        }
-                        match json_inputs_with_lines(&content) {
-                            Ok(vs) => inputs_values.extend(tag_filename(vs, &fname)),
-                            Err(e) => { eprintln!("jq: error (at {}:0): {}", file, e); process::exit(2); }
-                        }
-                    }
-                }
-            }
-            jq_jit::eval::set_inputs_queue(inputs_values);
+            jq_jit::eval::set_input_stream(Some(InputStream::new(&files, None, input_mode)));
         }
         process_input(&Value::Null, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
-        jq_jit::eval::clear_inputs_queue();
-    } else if filter.uses_inputs() && files.is_empty() && !slurp {
-        // The filter calls `input` / `inputs`; share one cursor between the
-        // per-document loop and the builtin so each `input` consumes the next
-        // remaining stdin value (#196). Pre-load everything into the inputs
-        // queue, then drain the queue while both sites pull through the same
-        // `read_next_input`.
-        let stdin_name: std::rc::Rc<str> = std::rc::Rc::from("<stdin>");
-        let inputs_values: Vec<jq_jit::eval::InputEntry> = if raw_input {
-            let buf = read_stdin_lossy();
-            tag_filename(raw_inputs_with_lines(&buf), &stdin_name)
-        } else {
-            let input_str = stdin_data.unwrap_or_default();
-            match json_inputs_with_lines(&input_str) {
-                Ok(vs) => tag_filename(vs, &stdin_name),
-                Err(e) => { eprintln!("jq: error (at <stdin>:0): {}", e); process::exit(2); }
+        jq_jit::eval::set_input_stream(None);
+    } else if filter.uses_inputs() {
+        jq_jit::eval::set_input_stream(Some(InputStream::new(&files, stdin_data, input_mode)));
+        while let Some(document) = jq_jit::eval::read_next_input() {
+            match document {
+                Ok(v) => process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error),
+                Err(e) => {
+                    print_jq_error(&e);
+                    input_failed = true;
+                    break;
+                }
             }
-        };
-        jq_jit::eval::set_inputs_queue(inputs_values);
-        // Drain the queue through `read_next_input` so the main-loop document
-        // and the `input`/`inputs` builtin share the cursor AND the
-        // `input_line_number` updates (#855).
-        while let Some(v) = jq_jit::eval::read_next_input() {
-            process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
         }
-        jq_jit::eval::clear_inputs_queue();
+        jq_jit::eval::set_input_stream(None);
     } else if stream_unbuffered {
         // #1133: --unbuffered JSON stdin streams value-by-value so a continuous
         // input flushes results as they arrive rather than blocking on EOF.
@@ -13639,24 +13503,27 @@ fn real_main() {
             let f = match std::fs::File::open(file) {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!("jq: error: Could not open file {}: {}", file, e);
-                    process::exit(2);
+                    inputs::report_unreadable(file, &e);
+                    continue;
                 }
             };
             let meta = match f.metadata() {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!("jq: error: Could not read file metadata {}: {}", file, e);
-                    process::exit(2);
+                    inputs::report_unreadable(file, &e);
+                    continue;
                 }
             };
             // Memory-map files to avoid heap allocation for file content
             let (mmap, content);
             if meta.len() > 0 {
-                mmap = Some(unsafe { memmap2::Mmap::map(&f) }.unwrap_or_else(|e| {
-                    eprintln!("jq: error: Could not mmap file {}: {}", file, e);
-                    process::exit(2);
-                }));
+                mmap = match unsafe { memmap2::Mmap::map(&f) } {
+                    Ok(map) => Some(map),
+                    Err(e) => {
+                        inputs::report_unreadable(file, &e);
+                        continue;
+                    }
+                };
                 content = &mmap.as_ref().unwrap()[..];
             } else {
                 mmap = None;
@@ -13706,7 +13573,8 @@ fn real_main() {
                 });
                 if let Err(e) = r {
                     eprintln!("jq: error (at {}:0): {}", file, e);
-                    process::exit(2);
+                    input_failed = true;
+                    break;
                 }
                 slurp_values.extend(values);
                 Ok(())
@@ -22543,7 +22411,7 @@ fn real_main() {
                 }
                 let _ = out.flush();
                 eprintln!("jq: error: {}", e);
-                process::exit(5);
+                process::exit(inputs::exit_status(5));
             }
         }
         if raw_input {
@@ -22569,7 +22437,10 @@ fn real_main() {
 
     // jq's status is that of the last document, not of any earlier one.
     if input_failed || (had_error && record::failed()) {
-        process::exit(5);
+        process::exit(inputs::exit_status(5));
+    }
+    if inputs::exit_status(0) != 0 {
+        process::exit(inputs::exit_status(0));
     }
     if exit_status {
         match exit_state.get() {

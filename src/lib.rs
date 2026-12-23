@@ -1,4 +1,5 @@
 pub mod input_check;
+pub mod inputs;
 pub mod layout;
 pub mod record;
 pub mod value;
