@@ -891,6 +891,7 @@ where F: FnMut(Value) -> Result<()> {
     while pos < bytes.len() {
         let (val, end) = parse_json_value(bytes, pos, 0)?;
         reject_adjacent_word_token(bytes, end)?;
+        crate::record::enter(end);
         cb(val)?;
         pos = skip_ws(bytes, end);
     }
@@ -1045,6 +1046,7 @@ where F: FnMut(Value, usize, usize) -> Result<()> {
     while pos < bytes.len() {
         let (val, end) = parse_json_value(bytes, pos, 0)?;
         reject_adjacent_word_token(bytes, end)?;
+        crate::record::enter(end);
         cb(val, pos, end)?;
         pos = skip_ws(bytes, end);
     }
@@ -1068,6 +1070,7 @@ where F: FnMut(usize, usize) -> Result<()> {
     while pos < bytes.len() {
         let end = skip_json_value(bytes, pos)?;
         reject_adjacent_word_token(bytes, end)?;
+        crate::record::enter(end);
         cb(pos, end)?;
         pos = skip_ws(bytes, end);
     }
@@ -1092,6 +1095,7 @@ where F: FnMut(usize, usize) -> Result<()> {
         let mut end = line_end;
         while end > pos && matches!(bytes[end - 1], b' ' | b'\t' | b'\r') { end -= 1; }
         if end > pos {
+            crate::record::enter(end);
             cb(pos, end)?;
         }
         pos = line_end + 1;
@@ -5149,6 +5153,7 @@ where F: FnMut(Value) -> Result<()> {
         } else {
             parse_json_value(bytes, pos, 0)?
         };
+        crate::record::enter(end);
         cb(val)?;
         pos = skip_ws(bytes, end);
     }

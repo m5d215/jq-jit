@@ -65,6 +65,33 @@ fn split_raw_lines(content: &str) -> impl Iterator<Item = &str> {
     body.split('\n').take(n)
 }
 
+fn count_newlines(text: &str) -> u64 {
+    text.bytes().filter(|&b| b == b'\n').count() as u64
+}
+
+/// Feed one `-R` file to `on_line`, line by line, or with `slurp` collect it
+/// in `pending`. jq reads all files as one text, so a last line without a
+/// newline stays in `pending` and continues in the next file. Line numbers
+/// restart with each file.
+fn read_raw_text(text: &str, slurp: bool, pending: &mut String, mut on_line: impl FnMut(&Value)) {
+    jq_jit::eval::set_input_line_number(0);
+    if slurp {
+        pending.push_str(text);
+        jq_jit::eval::set_input_line_number(count_newlines(text));
+        return;
+    }
+    for (i, piece) in text.split_inclusive('\n').enumerate() {
+        let Some(line) = piece.strip_suffix('\n') else {
+            pending.push_str(piece);
+            break;
+        };
+        pending.push_str(line);
+        jq_jit::eval::set_input_line_number(i as u64 + 1);
+        on_line(&Value::from_str(pending));
+        pending.clear();
+    }
+}
+
 fn raw_inputs_with_lines(content: &str) -> Vec<(Value, u64)> {
     // jq reports `input_line_number` as the count of `\n` consumed when the
     // value is emitted. A terminated line N gets N; an unterminated final line
@@ -356,6 +383,7 @@ struct ParFmt {
 struct BatchOut {
     bytes: Vec<u8>,
     errors: Vec<String>,
+    /// Whether the last record of the batch raised an error.
     had_error: bool,
     /// Whether any output value was emitted (for the `-e` running state).
     emitted_any: bool,
@@ -403,6 +431,7 @@ impl Worker {
     /// buffered branches would, so the result is byte-identical to
     /// sequential mode.
     fn run_record(&self, raw: &[u8], out: &mut BatchOut) {
+        out.had_error = false;
         let input = match json_to_value(unsafe { std::str::from_utf8_unchecked(raw) }) {
             Ok(v) => v,
             Err(e) => {
@@ -467,7 +496,9 @@ fn commit_batch(
         eprintln!("{}", msg);
     }
     let _ = out.write_all(&b.bytes);
+    record::restart();
     if b.had_error {
+        record::fail();
         *had_error = true;
     }
     if b.emitted_any {
@@ -644,6 +675,7 @@ fn run_parallel_json_stream(
 
 use jq_jit::value::{Value, json_to_value, json_stream, json_stream_reader, json_stream_offsets, json_stream_raw, json_stream_project, json_value_has_duplicate_keys, json_stream_has_duplicate_keys, json_object_get_num, json_object_get_two_nums, json_object_get_field_raw, json_object_get_fields_raw_buf, parse_json_num, json_value_length, json_object_keys_unsorted_to_buf,json_object_keys_join_to_buf, json_object_has_key, json_object_has_all_keys, json_object_has_any_key, json_object_del_field, json_object_del_fields, json_object_merge_literal, json_object_sort_keys, json_each_value_raw, json_each_value_cb, json_to_entries_raw, json_object_set_field_raw, json_object_update_field_num, json_object_update_field_num_chain,json_object_select_then_update_num, json_object_select_then_update_str_concat, json_object_select_compound_then_update_num, json_object_select_str_then_update_num, is_json_compact, push_json_compact_raw, push_tojson_raw, push_json_pretty_raw, push_json_pretty_raw_at, value_to_json_precise, value_to_json_pretty_ext, push_compact_line, push_compact_line_color, push_pretty_line, push_pretty_line_color, push_jq_number_bytes, write_value_compact_ext, write_value_compact_line, write_value_pretty_line_color, value_to_json_pretty_color, walk_json_transform_nums, pool_value, raw_contains_non_canonical_number, append_canonical_value, raw_contains_noncanon_escape, push_raw_canon_escapes};
 use jq_jit::input_check::{self, Framing};
+use jq_jit::record::{self, LineTracker};
 use jq_jit::layout::{Layout, LayoutWriter};
 
 /// Buffered stdout, laid out as requested on the command line.
@@ -3285,7 +3317,10 @@ fn real_main() {
         }
     };
 
+    // Some document failed; whether that decides the exit status depends on
+    // `record::failed()`. `input_failed` always does.
     let mut had_error = false;
+    let mut input_failed = false;
 
     // --unbuffered JSON stdin: stream values incrementally instead of pre-reading
     // the whole stream, so continuous/infinite inputs (e.g. `tail -f`, `pw-dump
@@ -4194,6 +4229,7 @@ fn real_main() {
     } else { None };
     let mut compact_buf: Vec<u8> = if use_compact_buf || use_pretty_buf || raw_csv_fields.is_some() { Vec::with_capacity(1 << 17) } else { Vec::new() };
     let process_input = |input: &Value, raw_bytes: Option<&[u8]>, out: &mut Output, cbuf: &mut Vec<u8>, any_false: &mut bool, had_error: &mut bool| {
+        record::restart();
         let result = filter.execute_cb(input, &mut |result| {
             if exit_status {
                 if !result.is_true() {
@@ -4273,7 +4309,8 @@ fn real_main() {
                 } else {
                     let formatted = format_value(result);
                     if raw_output0 && formatted.as_bytes().contains(&0) {
-                        print_jq_error(RAW_OUTPUT0_NUL_ERR);
+                        record::fail();
+                    print_jq_error(RAW_OUTPUT0_NUL_ERR);
                         *had_error = true;
                         return Ok(true);
                     }
@@ -4291,6 +4328,7 @@ fn real_main() {
                 // are JSON-encoded even under -r (NUL escaped to U+0000), so
                 // this only fires for genuine raw-string NUL content.
                 if raw_output0 && formatted.as_bytes().contains(&0) {
+                    record::fail();
                     print_jq_error(RAW_OUTPUT0_NUL_ERR);
                     *had_error = true;
                     return Ok(true);
@@ -4345,6 +4383,7 @@ fn real_main() {
                 std::process::exit(code);
             }
             print_jq_error_typed(&e);
+            record::fail();
             *had_error = true;
         }
     };
@@ -4513,13 +4552,7 @@ fn real_main() {
                 let input_check::Checked { text: input_str, framing, compact_lines, error: input_error, .. } =
                     input_check::prepare(input_str.as_bytes());
                 let input_bytes = input_str.as_bytes();
-                // input_line_number state: jq reports the count of '\n' consumed
-                // when the value was emitted by the parser's line buffer. Equivalent
-                // here: count newlines in input_bytes[0..value_end], then +1 if any
-                // newline still exists after value_end (i.e. the line containing the
-                // value was terminated).
-                let total_nl: u64 = input_bytes.iter().filter(|&&b| b == b'\n').count() as u64;
-                let line_state = std::cell::Cell::new((0u64, 0usize));
+                let _lines = LineTracker::new(&input_str);
                 let parse_result = if parallel_active {
                     run_parallel_json_stream(
                         &input_str, framing, parallel_jobs, &filter_str, &lib_dirs,
@@ -13525,21 +13558,13 @@ fn real_main() {
                     })
                 } else if use_compact_buf {
                     json_stream_offsets(&input_str, |v, start, end| {
-                        let (mut cnt, mut at) = line_state.get();
-                        while at < end { if input_bytes[at] == b'\n' { cnt += 1; } at += 1; }
-                        line_state.set((cnt, at));
-                        jq_jit::eval::set_input_line_number(if cnt < total_nl { cnt + 1 } else { cnt });
                         let raw = &input_bytes[start..end];
                         process_input(&v, Some(raw), &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
                         pool_value(v);
                         Ok(())
                     })
                 } else {
-                    json_stream_offsets(&input_str, |v, _start, end| {
-                        let (mut cnt, mut at) = line_state.get();
-                        while at < end { if input_bytes[at] == b'\n' { cnt += 1; } at += 1; }
-                        line_state.set((cnt, at));
-                        jq_jit::eval::set_input_line_number(if cnt < total_nl { cnt + 1 } else { cnt });
+                    json_stream(&input_str, |v| {
                         process_input(&v, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
                         pool_value(v);
                         Ok(())
@@ -13565,7 +13590,16 @@ fn real_main() {
     } else {
         // Process files
         let mut slurp_values: Vec<Value> = Vec::new();
+        // `-R` reads all files as one text: with `-s` the whole of it, else the
+        // line whose newline has not been seen yet.
+        let mut raw_text = String::new();
         for file in &files {
+            // Some paths write whole files straight to `out`, which must not
+            // overtake what the previous file left in the buffer.
+            if !compact_buf.is_empty() {
+                let _ = out.write_all(&compact_buf);
+                compact_buf.clear();
+            }
             // `input_filename` reports the source path of the current input;
             // "-" reads stdin and reports "<stdin>" (#926). For `--slurp`, all
             // files fold into one document and jq reports the LAST source —
@@ -13580,29 +13614,24 @@ fn real_main() {
                 if jsonc && !raw_input {
                     jq_jit::value::strip_json_comments(&mut s);
                 }
-                if slurp {
-                    if raw_input {
-                        for line in split_raw_lines(&s) {
-                            slurp_values.push(Value::from_str(line));
-                        }
-                    } else {
-                        if let Err(e) = json_stream(&s, |val| { slurp_values.push(val); Ok(()) }) {
-                            eprintln!("jq: error (at <stdin>:0): {}", e);
-                            had_error = true;
-                        }
-                    }
-                } else if raw_input {
-                    for line in split_raw_lines(&s) {
-                        let val = Value::from_str(line);
-                        process_input(&val, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
+                if raw_input {
+                    read_raw_text(&s, slurp, &mut raw_text, |line| {
+                        process_input(line, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
+                    });
+                } else if slurp {
+                    jq_jit::eval::set_input_line_number(count_newlines(&s));
+                    if let Err(e) = json_stream(&s, |val| { slurp_values.push(val); Ok(()) }) {
+                        eprintln!("jq: error (at <stdin>:0): {}", e);
+                        input_failed = true;
                     }
                 } else {
+                    let _lines = LineTracker::new(&s);
                     if let Err(e) = json_stream(&s, |val| {
                         process_input(&val, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
                         Ok(())
                     }) {
                         eprintln!("jq: error (at <stdin>:0): {}", e);
-                        had_error = true;
+                        input_failed = true;
                     }
                 }
                 continue;
@@ -13646,16 +13675,23 @@ fn real_main() {
             } else {
                 content
             };
+            if raw_input {
+                read_raw_text(&String::from_utf8_lossy(content), slurp, &mut raw_text, |line| {
+                    process_input(line, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
+                });
+                continue;
+            }
             // The raw-byte fast paths rely on well-formed, canonical input
-            // (#1159, #1161); `input_error` is reported after them. Slurp and
-            // raw input build values, so they only need valid UTF-8.
-            let input_check::Checked { text: content, framing, compact_lines, special_float, error: input_error } = if slurp || raw_input {
+            // (#1159, #1161); `input_error` is reported after them. Slurp
+            // builds values, so it only needs valid UTF-8.
+            let input_check::Checked { text: content, framing, compact_lines, special_float, error: input_error } = if slurp {
                 input_check::Checked { text: String::from_utf8_lossy(content), framing: Framing::Free, compact_lines: false, special_float: false, error: None }
             } else {
                 input_check::prepare(content)
             };
             let content: &str = &content;
-            let parse_result = if parallel_active && !slurp && !raw_input {
+            let _lines = (!slurp).then(|| LineTracker::new(content));
+            let parse_result = if parallel_active && !slurp {
                 run_parallel_json_stream(
                     content, framing, parallel_jobs, &filter_str, &lib_dirs,
                     memo_max_entries, par_fmt, &mut out, &exit_state, &mut had_error,
@@ -13663,17 +13699,11 @@ fn real_main() {
             } else if slurp {
                 // Slurp: collect all JSON values into an array, process once
                 let mut values = Vec::new();
-                let r = if raw_input {
-                    for line in split_raw_lines(content) {
-                        values.push(Value::from_str(line));
-                    }
+                jq_jit::eval::set_input_line_number(count_newlines(content));
+                let r = json_stream(content, |v| {
+                    values.push(v);
                     Ok(())
-                } else {
-                    json_stream(content, |v| {
-                        values.push(v);
-                        Ok(())
-                    })
-                };
+                });
                 if let Err(e) = r {
                     eprintln!("jq: error (at {}:0): {}", file, e);
                     process::exit(2);
@@ -22516,7 +22546,12 @@ fn real_main() {
                 process::exit(5);
             }
         }
-        if slurp && !slurp_values.is_empty() {
+        if raw_input {
+            // An empty input is still one document under `-s`.
+            if slurp || !raw_text.is_empty() {
+                process_input(&Value::from_str(&raw_text), None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
+            }
+        } else if slurp && !input_failed {
             let arr = Value::Arr(std::rc::Rc::new(slurp_values));
             process_input(&arr, None, &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
         }
@@ -22532,7 +22567,8 @@ fn real_main() {
         let _ = filter.dump_memo_stats(&mut stderr);
     }
 
-    if had_error {
+    // jq's status is that of the last document, not of any earlier one.
+    if input_failed || (had_error && record::failed()) {
         process::exit(5);
     }
     if exit_status {
