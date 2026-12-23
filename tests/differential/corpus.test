@@ -4357,3 +4357,26 @@ null
 
 walk(if type == "number" then . + 1 else . end)
 {"s":"\u3042","n":1}
+
+# ---------- Issue #1162: numbers jq reads beyond the JSON grammar ----------
+
+., tojson, .a, [.]
+{"a":01}
+
+., tojson, .a, [.]
+{"a":1.,"b":[.5,-.50,+01.50,007.5e2]}
+
+., length
+01
+
+., length
+.5
+
+.
+-
+
+.
+1e
+
+[.[] | fromjson]
+["01","1.",".5","-00.5"]

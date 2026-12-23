@@ -3,7 +3,8 @@
 //! Every raw-byte fast path skips parsing, so a corrupt record used to be
 //! copied or projected through with exit 0, and records were lost when a
 //! document did not sit on a line of its own. This corrupts well-formed
-//! streams at random (fixed seed) and compares results and exit code with
+//! streams at random (fixed seed), including the number spellings jq reads
+//! beyond the JSON grammar (#1162), and compares results and exit code with
 //! jq 1.8.x, over stdin and file input, for filters that take different raw
 //! paths. The filters never raise, so a nonzero exit always means a parse
 //! error.
@@ -25,10 +26,12 @@ const DOCS: &[&[u8]] = &[
     b"{ \"a\" : 4 , \"b\" : { \"k\" : [ ] } }",
     b"{\n\"a\":5,\"b\":\"\\ud83d\\ude00\\/\"\n}",
     "{\"a\":\"あ\",\"b\":false}".as_bytes(),
+    b"{\"a\":01.50,\"b\":[.5,1.,-007,2e3]}",
 ];
 const JUNK: &[&[u8]] = &[
     b"tru", b"\\q", b"\\u12", b"\\ud800", b",", b":", b"}", b"]", b"{", b"[", b"\"", b"-", b"\x01", b"\xff", b"x",
     b" ", b"\n", b"\"a\"", b"null", b"\\",
+    b"0", b".", b"e1", b"+",
 ];
 const FILTERS: &[&str] = &[".", ".a?", "{a:.a?}", "select(.a? != 1)", "empty", "type", "tojson", "[.]", "[.]|length"];
 
@@ -109,4 +112,19 @@ fn invalid_utf8_on_stdin_keeps_the_other_records() {
     let input = b"{\"a\":1}\n{\"a\":\"x\xffy\"}\n{\"a\":3}\n";
     let expected = "1\n\"x\u{fffd}y\"\n3\n".as_bytes().to_vec();
     assert_eq!(run(ours, ".a", input, None), (expected, Some(0)));
+}
+
+#[test]
+fn special_floats_are_not_copied_through() {
+    let ours = env!("CARGO_BIN_EXE_jq-jit");
+    let input = b"{\"a\":-nan}\n[nan]\n";
+    let path = std::env::temp_dir().join(format!("jqjit_1162_{}.json", std::process::id()));
+    std::fs::write(&path, input).expect("write input");
+    for file in [None, Some(path.as_path())] {
+        assert_eq!(run(ours, ".", input, file).0, b"{\"a\":null}\n[null]\n");
+        assert_eq!(run(ours, "tojson", input, file).0, b"\"{\\\"a\\\":null}\"\n\"[null]\"\n");
+    }
+    let pretty = Command::new(ours).arg(".").arg(&path).output().expect("spawn");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(pretty.stdout, b"{\n  \"a\": null\n}\n[\n  null\n]\n");
 }

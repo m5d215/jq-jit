@@ -6,22 +6,25 @@
 //! any of them runs: everything downstream may assume well-formed documents.
 //!
 //! The scanner builds nothing and allocates only its container stack. It
-//! accepts the same language as `value::parse_json_value` plus the number
-//! spellings jq reads (`.5`, `01`, `1.`).
+//! accepts the same language as `value::parse_json_value`.
 
 use std::borrow::Cow;
 
-use crate::value::{push_raw_canon_escapes, MAX_JSON_DEPTH};
+use crate::value::{normalize_jq_repr, push_raw_canon_escapes, MAX_JSON_DEPTH};
 
 /// JSON input that is safe to hand to the raw-byte fast paths.
 pub struct Checked<'a> {
     /// The well-formed documents that precede any error: valid UTF-8, with
-    /// string escapes already in the form jq prints (#1161).
+    /// string escapes (#1161) and finite numbers (#1162) already in the form
+    /// jq prints.
     pub text: Cow<'a, str>,
     pub framing: Framing,
     /// No whitespace in `text` except one newline after each document, so the
     /// whole of it is already laid out as `-c` output.
     pub compact_lines: bool,
+    /// Some value is `nan` or `infinity`: no canonical spelling keeps its
+    /// meaning, so documents cannot be copied to the output unseen.
+    pub special_float: bool,
     /// Why the input is malformed after `text`. jq prints the results for the
     /// leading documents first, then reports this and exits 5 (#856).
     pub error: Option<String>,
@@ -40,8 +43,14 @@ pub fn prepare(input: &[u8]) -> Checked<'_> {
             let column = before.len() - memchr::memrchr(b'\n', before).map_or(0, |nl| nl + 1) + 1;
             let error = format!("{} at line {line}, column {column}", bad.message);
             // The prefix is well-formed; assume the worst about the rest.
-            let scan =
-                Scan { noncanon_escape: true, non_ascii: true, framing: Framing::Free, compact_lines: false };
+            let scan = Scan {
+                noncanon_escape: true,
+                noncanon_number: true,
+                special_float: true,
+                non_ascii: true,
+                framing: Framing::Free,
+                compact_lines: false,
+            };
             (scan, &input[..bad.doc_start], Some(error))
         }
     };
@@ -51,14 +60,87 @@ pub fn prepare(input: &[u8]) -> Checked<'_> {
         // SAFETY: the scan saw only ASCII.
         Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(valid) })
     };
-    if !scan.noncanon_escape {
-        return Checked { text, framing: scan.framing, compact_lines: scan.compact_lines, error };
+    let text = if scan.noncanon_escape || scan.noncanon_number { Cow::Owned(canonicalize(&text)) } else { text };
+    Checked {
+        text,
+        framing: scan.framing,
+        compact_lines: scan.compact_lines,
+        special_float: scan.special_float,
+        error,
     }
-    let mut out = Vec::with_capacity(text.len());
-    push_raw_canon_escapes(&mut out, text.as_bytes());
+}
+
+/// Rewrite the strings and numbers of well-formed input the way jq prints
+/// them, leaving everything between tokens alone.
+fn canonicalize(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                push_raw_canon_escapes(&mut out, &b[start..i]);
+            }
+            b'0'..=b'9' | b'+' | b'-' | b'.' => {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'+' | b'-' | b'.')) {
+                    i += 1;
+                }
+                // Tokens are ASCII, so these are character boundaries.
+                out.extend_from_slice(canonical_number(&text[start..i]).as_bytes());
+            }
+            _ => {
+                while i < b.len() && !matches!(b[i], b'"' | b'0'..=b'9' | b'+' | b'-' | b'.') {
+                    i += 1;
+                }
+                out.extend_from_slice(&b[start..i]);
+            }
+        }
+    }
     // SAFETY: tokens are copied from `text` or re-encoded as UTF-8.
-    let text = Cow::Owned(unsafe { String::from_utf8_unchecked(out) });
-    Checked { text, framing: scan.framing, compact_lines: scan.compact_lines, error }
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// The spelling jq prints for a number lexeme it has read. Special floats
+/// come back unchanged, except that a nan loses its sign.
+fn canonical_number(lexeme: &str) -> Cow<'_, str> {
+    if lexeme.get(1..).is_some_and(|rest| rest.eq_ignore_ascii_case("nan")) {
+        return Cow::Borrowed(&lexeme[1..]);
+    }
+    let plain = respell_number(lexeme);
+    match normalize_jq_repr(&plain) {
+        Some(canonical) => Cow::Owned(canonical),
+        None => plain,
+    }
+}
+
+/// Reduce the spellings jq reads beyond the JSON grammar (`+1`, `01`, `1.`,
+/// `.5`) to JSON ones. #1162
+pub(crate) fn respell_number(lexeme: &str) -> Cow<'_, str> {
+    let (sign, rest) = match lexeme.as_bytes().first() {
+        Some(b'-') => ("-", &lexeme[1..]),
+        Some(b'+') => ("", &lexeme[1..]),
+        _ => ("", lexeme),
+    };
+    if !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        return Cow::Borrowed(lexeme);
+    }
+    let exp_at = rest.find(['e', 'E']).unwrap_or(rest.len());
+    let (mantissa, exp) = rest.split_at(exp_at);
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let significant = int.trim_start_matches('0');
+    let int_out = if significant.is_empty() { "0" } else { significant };
+    let has_dot = int.len() < mantissa.len();
+    if int_out == int && has_dot == !frac.is_empty() && !lexeme.starts_with('+') {
+        return Cow::Borrowed(lexeme);
+    }
+    let dot = if frac.is_empty() { "" } else { "." };
+    Cow::Owned(format!("{sign}{int_out}{dot}{frac}{exp}"))
 }
 
 /// How documents are laid out in a checked input.
@@ -76,6 +158,10 @@ pub enum Framing {
 struct Scan {
     /// Some string holds a byte sequence the output encoder would re-render.
     noncanon_escape: bool,
+    /// Some number is not spelled the way jq prints it.
+    noncanon_number: bool,
+    /// Some value is `nan` or `infinity`, which print as something else.
+    special_float: bool,
     /// Some byte is outside ASCII, so UTF-8 validity is still unchecked.
     non_ascii: bool,
     framing: Framing,
@@ -127,6 +213,8 @@ struct Scanner<'a> {
     /// OR of every string byte seen; bit 7 of any byte marks non-ASCII.
     seen: u64,
     noncanon_escape: bool,
+    noncanon_number: bool,
+    special_float: bool,
     framing: Framing,
     compact_lines: bool,
 }
@@ -228,7 +316,7 @@ impl Scanner<'_> {
         while i < b.len() && b[i].is_ascii_digit() {
             i += 1;
         }
-        if i > start && matches!(b.get(i), Some(b',' | b'}' | b']' | b'\n')) {
+        if i > start && (b[start] != b'0' || i == start + 1) && matches!(b.get(i), Some(b',' | b'}' | b']' | b'\n')) {
             return Ok(i);
         }
         self.scalar_slow(start)
@@ -247,9 +335,13 @@ impl Scanner<'_> {
             b"true" | b"false" | b"null" => Ok(end),
             _ => {
                 let unsigned = tok.strip_prefix(b"-").or_else(|| tok.strip_prefix(b"+")).unwrap_or(tok);
-                if is_number(unsigned)
-                    || [&b"nan"[..], b"inf", b"infinity"].iter().any(|s| unsigned.eq_ignore_ascii_case(s))
-                {
+                if is_number(unsigned) {
+                    self.noncanon_number |= !is_canonical_number(tok);
+                    Ok(end)
+                } else if [&b"nan"[..], b"inf", b"infinity"].iter().any(|s| unsigned.eq_ignore_ascii_case(s)) {
+                    self.special_float = true;
+                    // The sign of a nan means nothing; `-null` is not JSON.
+                    self.noncanon_number |= unsigned.len() < tok.len();
                     Ok(end)
                 } else if tok[0].is_ascii_alphabetic() {
                     Err((start, "Invalid literal"))
@@ -291,6 +383,18 @@ fn is_number(tok: &[u8]) -> bool {
         }
     }
     i == tok.len()
+}
+
+/// Whether a lexeme accepted by [`is_number`] is certain to be printed as is.
+fn is_canonical_number(tok: &[u8]) -> bool {
+    let unsigned = tok.strip_prefix(b"-").unwrap_or(tok);
+    let int = unsigned.iter().take_while(|c| c.is_ascii_digit()).count();
+    let frac = &unsigned[int..];
+    int > 0
+        && (int == 1 || unsigned[0] != b'0')
+        // `1.` drops the dot, and `0.0000001` may turn scientific.
+        && (frac.is_empty() || frac.len() > 1 && !frac.starts_with(b".000000"))
+        && !frac.iter().any(|c| matches!(c, b'e' | b'E'))
 }
 
 /// Inputs below this size are scanned on the calling thread.
@@ -336,6 +440,8 @@ fn check_with(b: &[u8], threads: usize) -> Result<Scan, Malformed> {
             let part = worker.ok().and_then(|w| w.join().ok()).flatten();
             acc = acc.zip(part).map(|(x, y)| Scan {
                 noncanon_escape: x.noncanon_escape | y.noncanon_escape,
+                noncanon_number: x.noncanon_number | y.noncanon_number,
+                special_float: x.special_float | y.special_float,
                 non_ascii: x.non_ascii | y.non_ascii,
                 framing: if x.framing == Framing::Lines { y.framing } else { Framing::Free },
                 compact_lines: x.compact_lines & y.compact_lines,
@@ -348,7 +454,7 @@ fn check_with(b: &[u8], threads: usize) -> Result<Scan, Malformed> {
 
 /// Check a stream of JSON documents, starting at `i`, on the calling thread.
 fn scan(b: &[u8], mut i: usize) -> Result<Scan, Malformed> {
-    let mut s = Scanner { b, seen: 0, noncanon_escape: false, framing: Framing::Lines, compact_lines: true };
+    let mut s = Scanner { b, seen: 0, noncanon_escape: false, noncanon_number: false, special_float: false, framing: Framing::Lines, compact_lines: true };
     // Closing byte of each open container.
     let mut stack: Vec<u8> = Vec::new();
     let mut first = true;
@@ -358,6 +464,8 @@ fn scan(b: &[u8], mut i: usize) -> Result<Scan, Malformed> {
         if doc_start >= b.len() {
             return Ok(Scan {
                 noncanon_escape: s.noncanon_escape,
+                noncanon_number: s.noncanon_number,
+                special_float: s.special_float,
                 non_ascii: s.seen & HI != 0,
                 framing: s.framing,
                 compact_lines: s.compact_lines,
@@ -517,6 +625,29 @@ mod tests {
         ] {
             assert_eq!(prepare(input.as_bytes()).framing, expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn numbers_are_respelled() {
+        for (input, expected) in [
+            ("01", "1"),
+            ("000", "0"),
+            ("-00.10", "-0.10"),
+            ("1.", "1"),
+            (".5", "0.5"),
+            ("-.5e3", "-5E+2"),
+            ("+1", "1"),
+            ("007.5e2", "7.5E+2"),
+            ("1.e5", "1E+5"),
+            ("1.50", "1.50"),
+            ("-0", "-0"),
+            ("-nan", "nan"),
+            ("-Infinity", "-Infinity"),
+            ("[01,{\"01\":.5}, 1.]", "[1,{\"01\":0.5}, 1]"),
+        ] {
+            assert_eq!(prepare(input.as_bytes()).text, expected, "{input:?}");
+        }
+        assert!(matches!(prepare(b"[1,-2.50,\"01\",true]").text, Cow::Borrowed(_)));
     }
 
     #[test]
