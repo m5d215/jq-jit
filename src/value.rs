@@ -4908,7 +4908,7 @@ pub fn skip_json_value(b: &[u8], pos: usize) -> Result<usize> {
                 i = skip_ws(b, i + 1);
             }
         }
-        b'-' | b'+' | b'0'..=b'9' => {
+        b'-' | b'+' | b'.' | b'0'..=b'9' => {
             let mut i = pos;
             if b[i] == b'-' || b[i] == b'+' {
                 // Special-float literals (case-insensitive nan/inf/infinity)
@@ -5189,6 +5189,7 @@ fn parse_json_value(b: &[u8], pos: usize, depth: usize) -> Result<(Value, usize)
         b'"' => parse_json_string(b, pos),
         b'[' => parse_json_array(b, pos, depth),
         b'{' => parse_json_object(b, pos, depth),
+        b'.' => parse_json_number(b, pos),
         b'+' => {
             // +inf / +infinity / +nan are accepted by jq's input parser
             // (`+nan` collapses to the same NaN value as `-nan`).
@@ -5384,8 +5385,7 @@ fn parse_json_number(b: &[u8], pos: usize) -> Result<(Value, usize)> {
     // jq extension: tolerate a leading '+' the same way it tolerates '-'.
     else if i < b.len() && b[i] == b'+' { i += 1; }
     let digits_start = i;
-    if i < b.len() && b[i] == b'0' { i += 1; }
-    else { while i < b.len() && b[i].is_ascii_digit() { i += 1; } }
+    while i < b.len() && b[i].is_ascii_digit() { i += 1; }
     let int_len = i - digits_start;
     let has_dot = i < b.len() && b[i] == b'.';
     let mut frac_len = 0usize;
@@ -5409,6 +5409,15 @@ fn parse_json_number(b: &[u8], pos: usize) -> Result<(Value, usize)> {
         if i == exp_start {
             bail!("Invalid numeric literal");
         }
+    }
+    // jq also reads `01`, `1.` and `.5`. Parse the JSON spelling instead, so no
+    // repr keeps the original one. #1162
+    if (int_len > 1 && b[digits_start] == b'0') || (has_dot && (int_len == 0 || frac_len == 0)) {
+        // Safety: number bytes are ASCII digits/signs/dots, always valid UTF-8.
+        let lexeme = unsafe { std::str::from_utf8_unchecked(&b[pos..i]) };
+        let respelled = crate::input_check::respell_number(lexeme);
+        let (value, _) = parse_json_number(respelled.as_bytes(), 0)?;
+        return Ok((value, i));
     }
     // Fast path for simple integers: parse directly without f64::from_str overhead
     if !has_dot && !has_exp && (i - digits_start) <= 15 {

@@ -4497,7 +4497,7 @@ fn real_main() {
             } else {
                 // Raw-byte fast paths below rely on well-formed, canonical
                 // input (#1159, #1161); `input_error` is reported after them.
-                let input_check::Checked { text: input_str, framing, compact_lines, error: input_error } =
+                let input_check::Checked { text: input_str, framing, compact_lines, error: input_error, .. } =
                     input_check::prepare(input_str.as_bytes());
                 let input_bytes = input_str.as_bytes();
                 // input_line_number state: jq reports the count of '\n' consumed
@@ -13636,8 +13636,8 @@ fn real_main() {
             // The raw-byte fast paths rely on well-formed, canonical input
             // (#1159, #1161); `input_error` is reported after them. Slurp and
             // raw input build values, so they only need valid UTF-8.
-            let input_check::Checked { text: content, framing, compact_lines, error: input_error } = if slurp || raw_input {
-                input_check::Checked { text: String::from_utf8_lossy(content), framing: Framing::Free, compact_lines: false, error: None }
+            let input_check::Checked { text: content, framing, compact_lines, special_float, error: input_error } = if slurp || raw_input {
+                input_check::Checked { text: String::from_utf8_lossy(content), framing: Framing::Free, compact_lines: false, special_float: false, error: None }
             } else {
                 input_check::prepare(content)
             };
@@ -22417,6 +22417,7 @@ fn real_main() {
                 // this flag instead of repeating memchr per record.
                 let body_has_escapes = memchr::memchr(b'\\', cbody).is_some();
                 let bulk_safe = compact_lines
+                    && !special_float
                     && (!body_has_escapes
                         || (!raw_contains_surrogate_escape(cbody)
                             && !raw_contains_noncanon_escape(cbody)));
@@ -22426,7 +22427,9 @@ fn real_main() {
                 } else {
                     json_stream_raw(content, framing, |start, end| {
                         let raw = &content_bytes[start..end];
-                        if body_has_escapes && raw_contains_surrogate_escape(raw) {
+                        if (body_has_escapes && raw_contains_surrogate_escape(raw))
+                            || (special_float && raw_contains_non_canonical_number(raw))
+                        {
                             let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
                             process_input(&v, Some(raw), &mut out, &mut compact_buf, &mut any_output_false, &mut had_error);
                         } else if is_json_compact(raw) {
@@ -22451,8 +22454,13 @@ fn real_main() {
                 let content_bytes = content.as_bytes();
                 json_stream_raw(content, framing, |start, end| {
                     let raw = &content_bytes[start..end];
-                    push_json_pretty_raw(&mut compact_buf, raw, indent_n, tab);
-                    compact_buf.push(b'\n');
+                    if special_float && raw_contains_non_canonical_number(raw) {
+                        let v = json_to_value(unsafe { std::str::from_utf8_unchecked(raw) })?;
+                        push_pretty_line(&mut compact_buf, &v, indent_n, tab);
+                    } else {
+                        push_json_pretty_raw(&mut compact_buf, raw, indent_n, tab);
+                        compact_buf.push(b'\n');
+                    }
                     if compact_buf.len() >= 1 << 17 {
                         let _ = out.write_all(&compact_buf);
                         compact_buf.clear();
