@@ -60,6 +60,26 @@ null
 @html "<b>\(.)</b>", @base64 "x", (. | @json)
 "<&>"
 
+# ---------- Whitespace nested in the input never reaches the output ----------
+
+.a = 2
+{ "a" : 1 , "b" : { "k" : [ 1 , { } ] } }
+
+del(.a)
+{ "a" : 1 , "b" : { "k" : [ 1 , { } ] } }
+
+. + {z: 1}
+{ "a" : 1 , "b" : { "k" : [ 1 , { } ] } }
+
+.b, [.b], {b}, .zz // .b
+{ "a" : 1 , "b" : { "k" : [ 1 , { } ] } }
+
+to_entries
+{ "a" : 1 , "b" : { "k" : [ 1 , { } ] } }
+
+"x\(.b)"
+{ "a" : 1 , "b" : { "k" : [ 1 , { } ] } }
+
 # ---------- Issue #117: input_line_number ----------
 
 input_line_number
