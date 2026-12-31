@@ -67,7 +67,7 @@ fn corrupt_stream(rng: &mut Rng) -> Vec<u8> {
 }
 
 fn run(bin: &str, filter: &str, input: &[u8], file: Option<&Path>) -> (Vec<u8>, Option<i32>) {
-    let mut cmd = Command::new(bin);
+    let mut cmd = diff_harness::byte_exact_command(bin);
     cmd.args(["-c", filter]).args(file).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().expect("spawn");
     stdin_feed::feed_stdin(&mut child, if file.is_some() { b"" } else { input });

@@ -4,7 +4,7 @@
 //! This runs filters that take different raw-byte paths under every layout
 //! option, over stdin and file input, and compares the bytes with jq 1.8.x.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[path = "common/diff_harness.rs"]
 #[allow(dead_code)]
@@ -38,7 +38,7 @@ const LAYOUTS: &[&[&str]] = &[
 ];
 
 fn run(bin: &str, args: &[&str], file: Option<&str>) -> Vec<u8> {
-    let mut cmd = Command::new(bin);
+    let mut cmd = diff_harness::byte_exact_command(bin);
     cmd.args(args).args(file).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().expect("spawn");
     stdin_feed::feed_stdin(&mut child, if file.is_some() { b"" } else { INPUT.as_bytes() });

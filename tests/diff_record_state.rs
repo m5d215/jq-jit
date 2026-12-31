@@ -5,7 +5,7 @@
 //! is printed but does not fail the run. Compares with jq 1.8.x.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[path = "common/diff_harness.rs"]
 #[allow(dead_code)]
@@ -32,7 +32,7 @@ const MODES: &[&[&str]] = &[&["-c"], &[], &["-ce"], &["-r"], &["-S"], &["-c", "-
 type Outcome = (Vec<u8>, Option<i32>, Vec<String>);
 
 fn run(bin: &str, args: &[&str], stdin: &str) -> Outcome {
-    let mut cmd = Command::new(bin);
+    let mut cmd = diff_harness::byte_exact_command(bin);
     cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn");
     stdin_feed::feed_stdin(&mut child, stdin.as_bytes());
