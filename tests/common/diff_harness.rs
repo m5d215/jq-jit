@@ -144,6 +144,16 @@ where
     }
 }
 
+/// Command for tests that compare raw output bytes. The Windows build of jq
+/// writes CRLF unless `--binary` is given; jq-jit writes LF everywhere.
+pub fn byte_exact_command(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    if cfg!(windows) && bin != jq_jit_path() {
+        cmd.arg("--binary");
+    }
+    cmd
+}
+
 /// Locate a jq-1.8.x binary, or return `None`.
 pub fn resolve_jq(test_label: &str) -> Option<String> {
     let candidates: Vec<String> = std::env::var("JQ_BIN")

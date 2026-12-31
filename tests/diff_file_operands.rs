@@ -2,7 +2,7 @@
 //! `input` / `inputs` share. Compares stdout and exit status with jq 1.8.x.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[path = "common/diff_harness.rs"]
 #[allow(dead_code)]
@@ -36,7 +36,7 @@ impl Dir {
     }
 
     fn run(&self, bin: &str, args: &[&str]) -> (String, Option<i32>, String) {
-        let mut cmd = Command::new(bin);
+        let mut cmd = diff_harness::byte_exact_command(bin);
         cmd.args(args).current_dir(&self.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().expect("spawn");
         stdin_feed::feed_stdin(&mut child, b"8\n9\n");
