@@ -20,7 +20,7 @@ serde_json = "1"
 itoa = "1"
 compact_str = "0.10.0"
 memmap2 = "0.9"
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 memchr = "2"
 ryu = "1"
 stacker = "0.1"
